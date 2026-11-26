@@ -39,6 +39,8 @@ Changes to `docs/SPEC.md` that were agreed after it was written. Newest first. F
   - a container's cold start: `open_resources` (SSM, the pool's first connect, which can wait for Neon to wake) runs before Mangum, so it isn't in `Latency`, and a cold start that fails sends no `Fault` (review finding).
 
   So step 27's availability must also use API Gateway's free stage metrics (`5xx`, `4xx`, `Count`), and its latency picture Lambda's `Duration` and `InitDuration`. These latencies are measured inside the Lambda, without the client's internet hop that step 26's k6 numbers include.
+
+  **Measured after the deploy (2026-11-26):** in the first 10 requests to a fresh image, k6 saw a 9.05 s maximum and a 5.13 s p95, while `Latency{retrieve}` recorded a 1,523 ms maximum and a 1,460 ms p95. The cold start's roughly 7.5 s is outside the metric, as expected. So step 26 reports client-side latency from k6, and step 27's dashboard puts `InitDuration` next to `Latency`.
 - **Review findings rejected (2026-11-25), each checked against the code:**
   - "Use a raw ASGI middleware, `BaseHTTPMiddleware` is slow and stops the timer at headers": its overhead is well under 1 ms against a 400 ms target, and these JSON responses are sent in one body, so "headers ready" is "sent". A raw ASGI wrapper is more code to explain for no measurable gain.
   - "Routes must set `request.state` on every return path by hand": both paths in each route are covered by tests (hit, miss; reranked, not). The alternative, a response header for the middleware, exposes internals to clients.
