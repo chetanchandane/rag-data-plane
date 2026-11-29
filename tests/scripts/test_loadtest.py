@@ -142,3 +142,92 @@ def test_corpus_refuses_a_document_above_the_tokens_level(tmp_path, monkeypatch)
     write_corpus(tmp_path, monkeypatch, data=data, sha256=sha, level=2)
     with pytest.raises(SystemExit, match="above level 1"):
         loadtest.corpus()
+
+
+# Step 26: `report`'s window and cost (no AWS).
+
+
+def test_window_widens_to_whole_minutes():
+    start, end = loadtest.window("2026-11-28T10:00:42.120Z", "2026-11-28T10:05:13.900Z")
+    assert start.isoformat() == "2026-11-28T10:00:00+00:00"
+    assert end.isoformat() == "2026-11-28T10:06:00+00:00"
+
+
+def test_window_keeps_an_end_already_on_the_minute():
+    _, end = loadtest.window("2026-11-28T10:00:00Z", "2026-11-28T10:05:00Z")
+    assert end.isoformat() == "2026-11-28T10:05:00+00:00"
+
+
+def summary(metrics: dict) -> dict:
+    return {"metrics": {name: {"values": values} for name, values in metrics.items()}}
+
+
+def test_run_cost_adds_every_part_and_divides_by_successful_requests():
+    s = summary(
+        {
+            "http_reqs": {"count": 500},
+            "http_req_failed": {"passes": 0, "fails": 500, "rate": 0.0},
+            "embedded_chars": {"count": 160 * 120},
+            "llm_cost_usd": {"count": 0.35},
+            "uncached_requests": {"count": 160},
+        }
+    )
+    cw = {"lambda_billed_ms": 600_000, "lambda_invocations": 500, "api_count": 500}
+    cost = loadtest.run_cost(s, cw, memory_mb=1024)
+    usd = cost["usd"]
+    assert usd["lambda"] == pytest.approx(600 * 0.0000166667 + 500 * 0.2e-6, abs=1e-6)
+    assert usd["api_gateway"] == pytest.approx(0.0005)
+    assert usd["titan_estimate"] == pytest.approx(160 * 120 / 4 * 0.02e-6, abs=1e-6)
+    assert usd["llm"] == 0.35
+    assert usd["cohere_assumed"] == pytest.approx(0.32)
+    assert usd["neon"] == 0.0
+    assert cost["ok_requests"] == 500
+    assert cost["usd_per_1000_requests"] == pytest.approx(cost["total_usd"] * 2, rel=1e-3)
+
+
+def test_run_cost_counts_only_200s_when_the_script_tags_them():
+    # throttle_check: 600 sent, 320 got through; 429s aren't requests the API answered.
+    s = summary(
+        {
+            "http_reqs": {"count": 600},
+            "http_reqs{status:200}": {"count": 320},
+            "http_req_failed": {"passes": 0, "fails": 600, "rate": 0.0},
+        }
+    )
+    cw = {"lambda_billed_ms": 0, "lambda_invocations": 0, "api_count": 600}
+    cost = loadtest.run_cost(s, cw, memory_mb=1024)
+    assert cost["ok_requests"] == 320
+    assert cost["usd"]["llm"] == 0.0
+
+
+def test_run_cost_prefers_cohere_searches_over_uncached_requests():
+    # 10 uncached, but 2 skipped the reranker (breaker open): Cohere ran 8 searches.
+    s = summary(
+        {
+            "http_reqs": {"count": 10},
+            "http_req_failed": {"passes": 0, "fails": 10, "rate": 0.0},
+            "uncached_requests": {"count": 10},
+            "cohere_searches": {"count": 8},
+        }
+    )
+    cw = {"lambda_billed_ms": 0, "lambda_invocations": 10, "api_count": 10}
+    assert loadtest.run_cost(s, cw, memory_mb=1024)["usd"]["cohere_assumed"] == pytest.approx(0.016)
+
+
+def test_report_refuses_while_api_gateway_is_still_counting():
+    s = summary({"http_reqs": {"count": 600}})
+    with pytest.raises(SystemExit, match="hasn't caught up"):
+        loadtest.check_caught_up(s, {"api_count": 339.0, "lambda_invocations": 330.0})
+    with pytest.raises(SystemExit, match="hasn't caught up"):
+        loadtest.check_caught_up(s, {"api_count": None, "lambda_invocations": 0.0})
+    with pytest.raises(SystemExit, match="REPORT lines"):
+        loadtest.check_caught_up(s, {"api_count": 600.0, "lambda_invocations": 0.0})
+    loadtest.check_caught_up(s, {"api_count": 600.0, "lambda_invocations": 330.0})
+
+
+def test_api_id_comes_only_from_an_execute_api_url():
+    url = "https://abc123.execute-api.us-east-2.amazonaws.com"
+    assert loadtest.api_id_from_url(url) == "abc123"
+    for bad in ("abc123.execute-api.us-east-2.amazonaws.com", "https://api.example.com"):
+        with pytest.raises(SystemExit):
+            loadtest.api_id_from_url(bad)

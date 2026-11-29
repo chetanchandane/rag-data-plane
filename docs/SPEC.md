@@ -635,7 +635,7 @@ Queue and worker tests run against the deployed stack with a dedicated test tena
 - `query_mix`: `/v1/query` at 2 requests/s, 70% repeated questions (cache hits).
 - Report p50, p95, p99, error rate, peak Lambda concurrency and cost per 1,000 queries. Report retrieval separately from end-to-end, since the LLM dominates latency, and say whether Neon's cold start is included.
 
-**SLO targets** (to confirm with the first load test)
+**SLO targets** (confirmed by the first load test, DECISIONS 2026-11-28, "Step 26")
 
 | SLO | Target |
 | --- | --- |

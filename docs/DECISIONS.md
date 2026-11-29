@@ -2,6 +2,57 @@
 
 Changes to `docs/SPEC.md` that were agreed after it was written. Newest first. Format: date, decision, why.
 
+## 2026-11-28: Step 26, k6 load tests
+
+- **Three scripts sharing `load/lib.js`** (Chetan, 2026-11-28): `retrieve_ramp.js`, `query_mix.js` and `throttle_check.js`. Commands: `docs/runbooks/load-test.md`, section 4. Results: `load/results/`, one JSON per run (the k6 summary, plus what `scripts/loadtest.py report` adds from CloudWatch).
+- **Round request budgets** (Chetan, 2026-11-28), so every run sends a known number of requests and spends a known amount:
+  - `retrieve_ramp`: SPEC's 5 to 20 requests/s over 5 minutes schedules about 3,750. A cap of **3,700** skips the last ~2.5 s instead of sending them.
+  - `query_mix`: **500** requests at 2/s (4 min 10 s).
+  - `throttle_check`: **600** (20/s for 30 s).
+  - The cap uses k6's global `exec.scenario.iterationInTest`. Iterations past it return without a request, so the arrival rate stays SPEC's.
+- **`query_mix` aborts on a spend guard** (Chetan, 2026-11-28): k6 thresholds with `abortOnFail` on the summed `usage.cost_usd` (**$0.50**) and on uncached requests, each at most one Cohere search (**200**). Measured: $0.324 and 161. A third aborts on any answer whose `cost_usd` is null (a model without a price in `api/llm.py`), which the dollar guard can't add up (review finding).
+- **`retrieve_ramp` doesn't rerank.** It measures retrieval alone (Titan + the RRF SQL), and two runs would have cost about 7,500 Cohere searches. `/v1/query` reranks every uncached request, so `query_mix` covers Cohere.
+- **The `query_mix` sequence is fixed, not random.** In each block of 10 requests:
+  - 7 repeat one of 10 hot questions, cycling through them;
+  - 3 ask the next question from the other 170 (140 answerable and 30 unanswerable, in one seeded shuffle). None repeats, so none can be a hit.
+  - The hot set is the first 10 answerable questions the baseline answered cleanly (not abstained, not degraded, primary citation OK), because abstained and degraded answers are never cached.
+  - Expected hit rate 68% (each hot question's first ask misses); measured 67.8%.
+- **Only `retrieve_ramp` has a cold and a warm run** (Chetan, 2026-11-28). That's where Neon's wake-up shows, and the retrieve target is for a warm system.
+  - A second `query_mix` would double the LLM spend. It would also hit the 24-hour cache with the first run's "new" questions, unless the tenant's epoch were bumped first.
+  - Cold means Neon's production endpoint reported `idle` (Neon API) just before the run; it had last been active two days earlier.
+- **`throttle_check` runs after the throttle is put back,** so its 429s also prove the restore worked.
+- **Latencies are client-side, from the laptop** (DECISIONS 2026-11-25), and the step 25 EMF numbers sit next to them:
+  - k6's warm retrieve p50 is 191 ms against 75 ms inside the Lambda, so the internet hop and TLS add about 115 ms at the median.
+  - CloudWatch percentiles are estimates from its own buckets. For `query_mix`'s 161 uncached answers, EMF's p95 (5.05 s) came out slightly above k6's (4.92 s).
+- **Cost per 1,000** is the run's cost divided by its 2xx responses (`loadtest.py report`):
+  - Lambda is billed duration × 1 GB, plus requests.
+  - API Gateway is $1 per million.
+  - LLM is the responses' `usage.cost_usd`.
+  - Titan is estimated at 4 characters per token, because the API doesn't return its token count.
+  - **Cohere is assumed at $2 per 1,000 searches**, counted as uncached 200s whose `degraded` doesn't include `reranker` (`cohere_searches`; the first run predates it and had none skipped), Rerank 3.5's list price, since `rerank-v5.0-fast`'s isn't published. Check it against the Cohere bill.
+  - Neon is $0, because it's on the free plan.
+- **Results** (image `10eeb06`, account 905418224080, us-east-2, 2026-11-29 03:31 to 03:51 UTC):
+
+  | Run | Requests | Errors | p50 | p95 | p99 | Peak concurrency | Cost per 1,000 |
+  | --- | --- | --- | --- | --- | --- | --- | --- |
+  | `retrieve_ramp`, Neon cold | 3,700 | 12 × 503 (0.32%) | 206 ms | 328 ms | 2,056 ms | 31 | $0.0045 |
+  | `retrieve_ramp`, warm | 3,700 | 0 | 191 ms | **261 ms** | 384 ms | 5 | $0.0036 |
+  | `query_mix`, uncached (161) | 500 in all | 0 | 2.03 s | **4.92 s** | 15.7 s | 6 | $4.06 per 1,000 uncached answers |
+  | `query_mix`, all, 67.8% hits | 500 | 0 | 105 ms | 2.88 s | 10.1 s | 6 | $1.31 |
+  | `throttle_check`, real 10/20 | 600 | 270 × 429, by design | 146 ms | 202 ms | 319 ms | 7 | $0.0045 (API Gateway priced on all 600 in its `Count`; whether a 429 is billed wasn't checked) |
+
+  **Total spend about $0.69**: $0.32 LLM, $0.32 Cohere (assumed), under $0.05 for the rest.
+- **SLO targets: confirmed, unchanged** (Chetan, 2026-11-28).
+  - `/v1/retrieve` p95, warm, < 400 ms: measured 261 ms client-side, 97 ms in the Lambda. Keeping 400 leaves room for the client's network, which this target includes.
+  - `/v1/query` p95 < 8 s: measured 4.92 s uncached. The tail is long, though (p99 15.7 s). All 8 degraded answers of the 161 were `citation_retry` (the backup model answering after the primary's citations failed), and so were all 6 answers over 10 s (Logs Insights). A fix for the tail is a faster first answer, not more capacity.
+  - 99.5% availability: no 5xx while warm. The cold-start finding below is the risk to it.
+  - Ingestion freshness: not part of this step. `IngestFreshness` (step 25) measures it.
+- **Finding: a burst against a cold Neon compute gets 503s.**
+  - **What happened:** in the cold ramp's first seconds, 12 requests on 12 new Lambda containers each got `QueryCanceledError: canceling statement due to statement timeout`, after about 3 to 5 s. The API's statement timeout is 2 s (`API_STATEMENT_TIMEOUT_MS`). Their connections succeeded, so the first statements on the newly woken compute were what ran long, most likely reading from storage into an empty cache.
+  - **The API behaved as designed** (step 23): a 503 with `Retry-After`, not a hang. Step 25's single request after a deploy, by contrast, waited 9 s and got a 200.
+  - **Not fixed in this step.** The options are for Chetan to decide: a longer timeout only for a newly woken compute's first statement; one retry of a timed-out statement on a fresh connection; or accept it and let clients honour `Retry-After`. Neon's paid plan can also disable autosuspend.
+- **API Gateway's stage metrics lag.** Two minutes after `throttle_check`, `Count` and `4xx` showed 339 and 151. A few minutes later they showed 575 and 260, and about 10 minutes after the run 600 and 270. The access log and k6 had all 600 (330 × 200, 270 × 429) straight away. `report` should run 5 minutes or more after a run, and refuses to write while API Gateway's `Count` is below k6's request count (review finding). It also refuses a window CloudWatch returns as more than one datapoint, `PartialData`, and any account but 905418224080. The Lambda ran exactly 330 times, so a throttled request never reaches it.
+
 ## 2026-11-25: Step 25, metrics for the SLOs
 
 - **8 custom metrics** (Chetan, 2026-11-25), in namespace `ragdp`, by `Route` (`retrieve`, `query` or `other`). Each metric name with each set of dimension values is one billed metric, about $0.30 a month for every month it's sent, prorated by the hour:

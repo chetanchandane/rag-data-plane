@@ -73,6 +73,8 @@ uv run pytest -m paid tests/leak/test_query_leaks_paid.py -s  # sampled /v1/quer
 uv run pytest -m eval -s               # step 18 eval run + quality gate (about $1; EVAL_LIMIT=3 for a cents smoke test)
 PYTHONPATH=services uv run python scripts/loadtest.py ingest --api-url "$API_URL"   # load-test tenant's corpus in production (Titan, about $0.02)
 TOKEN=$(PYTHONPATH=services uv run python scripts/loadtest.py token) k6 run -e API_URL="$API_URL" load/smoke.js   # 10-request smoke run (docs/runbooks/load-test.md)
+k6 run -e API_URL="$API_URL" -e TOKEN="$TOKEN" -e RUN=<date>_<sha>_retrieve_ramp_warm load/retrieve_ramp.js   # step 26 runs: retrieve_ramp, query_mix (about $0.65), throttle_check (runbook section 4)
+PYTHONPATH=services uv run python scripts/loadtest.py report load/results/<run>.json --api-url "$API_URL"   # CloudWatch numbers + cost into a run's results file
 terraform -chdir=infra/envs/prod fmt -recursive && terraform -chdir=infra/envs/prod validate
 ```
 
@@ -190,7 +192,7 @@ Same rules as before (DECISIONS 2026-11-25, "Slice 4 step list"). SLO targets co
   *Done when:* the quota is raised, the corpus is `indexed`, and a 10-request k6 smoke run against the deployed `/v1/retrieve` returns 200s.
 - [x] **25. Metrics for the SLOs.** CloudWatch EMF from both Lambdas. The API: latency by route, status class, `degraded` and cache hit. The worker: seconds from upload to `indexed` (ingestion freshness). Keep it to about 8 custom metrics (about $2 a month).
   *Done when:* unit tests check the emitted EMF shape, and after a deploy the metrics show up in CloudWatch.
-- [ ] **26. k6 load tests.** `load/retrieve_ramp.js` and `load/query_mix.js` exactly as SPEC: Proof, "Load test (k6)". Run from the laptop, with the throttle raised; plus one 30 s run at 20 requests/s against the real throttle, showing the 429s. One run from a cold Neon compute and one warm. Results in `load/results/`: p50/p95/p99, error rate, peak Lambda concurrency, cache hit rate, cost per 1,000 queries, with retrieval and end-to-end separate. About $0.80.
+- [x] **26. k6 load tests.** `load/retrieve_ramp.js` and `load/query_mix.js` exactly as SPEC: Proof, "Load test (k6)". Run from the laptop, with the throttle raised; plus one 30 s run at 20 requests/s against the real throttle, showing the 429s. One run from a cold Neon compute and one warm. Results in `load/results/`: p50/p95/p99, error rate, peak Lambda concurrency, cache hit rate, cost per 1,000 queries, with retrieval and end-to-end separate. About $0.80.
   *Done when:* both runs are committed, the throttle is back to 10/20 with `plan` clean, and SPEC's SLO targets are confirmed or revised in DECISIONS.
 - [ ] **27. SLO dashboard and alarms.** Terraform: a CloudWatch dashboard (p95 per route, availability, freshness, DLQ depth, concurrency, throttles) and alarms on the confirmed targets to the existing SNS topic. Chetan applies.
   *Done when:* `plan` is clean after the apply, and a deliberately breached threshold fires an alarm email.
