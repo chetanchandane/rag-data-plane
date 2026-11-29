@@ -26,15 +26,17 @@ Latest run (2026-11-24, on the recreated `eval` branch; the same matrix passes i
 
 ## Eval baseline
 
-150 answerable and 30 unanswerable questions through `/v1/query`, scored by an LLM judge from a different model family than the ones that answer (`tests/eval/`, `eval/README.md`):
+150 answerable and 30 unanswerable questions through `/v1/query`, scored by an LLM judge from a different model family than the ones that answer (`tests/eval/`, `eval/README.md`). Baseline `eval/results/2026-11-25_ce7f4b49934f.json` (step 19, the one `eval/gate.json` uses):
 
 | Context recall | Faithfulness | Answer relevance | Citation validity | Unanswerable refused | p50 / p95* | LLM cost per 1,000 queries |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 99.3% | 99.5% | 96.9% | 96.7% | 30 / 30 | 2.5 s / 10.4 s | $2.09 |
+| 98.0% (147 / 150) | 99.6% | 95.2% | 98.0% (147 / 150) | 30 / 30 | 2.5 s / 7.4 s | $2.09 |
 
-\*Measured in-process on a laptop, with the query embedding from a committed fixture: no Titan call, no Lambda or API Gateway. Cohere rerank (one call per query) is not in the cost.
+\*Measured in-process on a laptop, with the query embedding from a committed fixture: no Titan call, no Lambda or API Gateway. Cohere rerank (one call per query) is not in the cost. The deployed numbers are under "Load test".
 
-Every answer's quotes are checked against the source text: an answer that fails twice becomes an abstain, never an unverified answer. The quality gate (`tests/eval/`; `eval.yml` once its AWS role is applied) fails a run if context recall, faithfulness, answer relevance or the primary model's own citation validity drops more than 3 points from this baseline, or if citation validity falls below 95% (temporary; SPEC's target is 98%) or abstain precision below 80%. Latency, cost and refusals are reported, not gated. Side by side with the earlier Qdrant pipeline, ClinRAG (faithfulness 0.79, answer relevance 0.75, context recall 0.89, median 15.2 s), on different documents and questions: `eval/README.md`.
+Citation validity rose from 96.7% (step 18) to 98.0% by fixing the PDF parser, not loosening the check. Of 7 rejected quotes studied, none was invented text; 3 failed because footnote or page-number text sat inside the sentence, which the parser now moves out (`eval/README.md`, DECISIONS 2026-11-24 "Step 19"). Two golden quotes were also corrected between the runs. 147 of 150 is exactly SPEC's 98% line, and run-to-run noise is about ±2 questions.
+
+Every answer's quotes are checked against the source text: an answer that fails twice becomes an abstain, never an unverified answer. The quality gate (`tests/eval/`; `eval.yml` once its AWS role is applied) fails a run if context recall, faithfulness, answer relevance or the primary model's own citation validity drops more than 3 points from this baseline, or if citation validity falls below 98% or abstain precision below 80%. Latency, cost and refusals are reported, not gated. Side by side with the earlier Qdrant pipeline, ClinRAG (faithfulness 0.79, answer relevance 0.75, context recall 0.89, median 15.2 s), on different documents and questions: `eval/README.md`.
 
 
 ## Resilience
@@ -52,3 +54,21 @@ Every row of SPEC's chaos table passes (step 23). The dependency faults run in C
 | Postgres statement timeout | Postgres cancels the statement at 2 s, and the API answers 503 with `Retry-After: 1` |
 
 Each failing dependency (query embedding, reranker, primary LLM) has a circuit breaker, per Lambda instance: 5 failures in 30 s skip it for 30 s, with the same fallback and flag. Answers are cached until the tenant's index changes: any activation or delete moves the cache key on, so a deleted document never comes back through the cache.
+
+## Load test
+
+k6 against the deployed API as a load-test tenant holding the same 12 FDA guidances, from a laptop, so latencies are client-side and include the internet hop to us-east-2 (`load/`, `docs/runbooks/load-test.md`, DECISIONS 2026-11-28 "Step 26"). Image `10eeb06`, 2026-11-28.
+
+| Run | Requests | Errors | p50 | p95 | p99 | Peak Lambdas | Cost per 1,000 |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| `/v1/retrieve`, 5 to 20 requests/s, warm | 3,700 | 0 | 191 ms | 261 ms | 384 ms | 5 | $0.0036 |
+| `/v1/retrieve`, same ramp, Neon cold | 3,700 | 12 × 503 | 206 ms | 328 ms | 2,056 ms | 31 | $0.0045 |
+| `/v1/query`, 2 requests/s, uncached answers (161) | 500 in all | 0 | 2.03 s | 4.92 s | 15.7 s | 6 | $4.06* |
+| `/v1/query`, all requests, 67.8% cache hits | 500 | 0 | 105 ms | 2.88 s | 10.1 s | 6 | $1.31* |
+
+\*Includes Cohere at an assumed $2 per 1,000 searches (its price for `rerank-v5.0-fast` isn't published) and LLM tokens; Neon is on the free plan.
+
+- **SLO targets confirmed:** `/v1/retrieve` p95 under 400 ms warm (261 ms; 97 ms inside the Lambda), `/v1/query` p95 under 8 s (4.92 s uncached).
+- **The slow tail is citation retries.** All 8 degraded answers, and all 6 over 10 s, were the backup model answering after the primary's quotes failed the check.
+- **Cold start:** in the first seconds after Neon woke, 12 requests on 31 new Lambdas ran past the 2 s statement timeout and got a 503 with `Retry-After`. Recorded, not yet fixed.
+- **Throttle:** 20 requests/s for 30 s against the stage limit (10/s, burst 20) got 330 answers and 270 × 429, and the Lambda ran 330 times: a throttled request never reaches it.
