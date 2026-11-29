@@ -194,7 +194,7 @@ Same rules as before (DECISIONS 2026-11-25, "Slice 4 step list"). SLO targets co
   *Done when:* unit tests check the emitted EMF shape, and after a deploy the metrics show up in CloudWatch.
 - [x] **26. k6 load tests.** `load/retrieve_ramp.js` and `load/query_mix.js` exactly as SPEC: Proof, "Load test (k6)". Run from the laptop, with the throttle raised; plus one 30 s run at 20 requests/s against the real throttle, showing the 429s. One run from a cold Neon compute and one warm. Results in `load/results/`: p50/p95/p99, error rate, peak Lambda concurrency, cache hit rate, cost per 1,000 queries, with retrieval and end-to-end separate. About $0.80.
   *Done when:* both runs are committed, the throttle is back to 10/20 with `plan` clean, and SPEC's SLO targets are confirmed or revised in DECISIONS.
-- [ ] **27. SLO dashboard and alarms.** Terraform: a CloudWatch dashboard (p95 per route, availability, freshness, DLQ depth, concurrency, throttles) and alarms on the confirmed targets to the existing SNS topic. Chetan applies.
+- [x] **27. SLO dashboard and alarms.** Terraform: a CloudWatch dashboard (p95 per route, availability, freshness, DLQ depth, concurrency, throttles) and alarms on the confirmed targets to the existing SNS topic. Chetan applies.
   *Done when:* `plan` is clean after the apply, and a deliberately breached threshold fires an alarm email.
 - [ ] **28. Scale probe.** On a throwaway Neon branch, recall SQL latency at 10k, 25k and 50k chunks with synthetic vectors (Neon's free plan caps storage at 0.5 GB), exact scan against HNSW with iterative scan, under RLS as `app_api`. Free: no Titan.
   *Done when:* the numbers are committed and show where exact scan crosses the `/v1/retrieve` p95 target.

@@ -108,6 +108,17 @@ module "observability" {
   name_prefix = var.name_prefix
   dlq_name    = module.ingest.dlq_name
   alert_email = var.alert_email
+  # SLO alarms and dashboard (step 27)
+  region               = var.region
+  api_id               = module.api.api_id
+  api_stage            = module.api.stage_name
+  api_function_name    = module.api.api_function_name
+  worker_function_name = module.ingest.worker_function_name
+  api_access_log_group = module.api.access_log_group
+}
+
+output "slo_dashboard_url" {
+  value = "https://${var.region}.console.aws.amazon.com/cloudwatch/home?region=${var.region}#dashboards/dashboard/${module.observability.dashboard_name}"
 }
 
 output "raw_bucket" {

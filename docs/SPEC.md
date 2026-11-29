@@ -527,8 +527,9 @@ infra/
     secrets/              # SSM SecureString parameter names only; values set out of band
     issuer/               # stand-in token issuer: private bucket + CloudFront (OAC) serving
                           # the OIDC discovery document and JWKS (DECISIONS 2026-11-21)
-    observability/        # alarms (DLQ depth > 0, 5xx rate, p95, worker errors),
-                          # log retention 14 days, AWS Budget alerts
+    observability/        # alarms (DLQ depth > 0, 5xx burn rate, p95, freshness, worker errors),
+                          # the SLO dashboard (DECISIONS 2026-11-29), log retention 14 days,
+                          # AWS Budget alerts
   envs/
     prod/
       main.tf  backend.tf  variables.tf  prod.tfvars  jwks.json
@@ -690,7 +691,7 @@ Post: what the API does when the reranker or the LLM goes down.
 ### Slice 4: Scale evidence (2 days)
 
 - [ ] k6 results committed, with retrieval and end-to-end numbers reported separately
-- [ ] SLO dashboard and alarms live
+- [x] SLO dashboard and alarms live
 - [ ] "At 100x" note written
 - [ ] README leads with the architecture diagram, measured numbers and one-command setup
 

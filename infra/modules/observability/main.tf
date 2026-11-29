@@ -1,6 +1,6 @@
-# Slice 1 observability (SPEC: Infrastructure, "observability"): the DLQ alarm and the AWS
-# Budget alerts. The API alarms (5xx rate, p95) come with the API in Slice 2. Log retention
-# is set where each log group is created (the ingest module for the worker).
+# Observability (SPEC: Infrastructure, "observability"): the DLQ alarm and the AWS Budget
+# alerts (Slice 1), the SLO alarms (slo_alarms.tf) and the SLO dashboard (dashboard.tf), step
+# 27. Log retention is set where each log group is created (the api and ingest modules).
 
 resource "aws_sns_topic" "alerts" {
   name = "${var.name_prefix}-alerts"

@@ -14,3 +14,13 @@ output "api_function_name" {
 output "access_log_group" {
   value = aws_cloudwatch_log_group.access.name
 }
+
+# The dimensions of API Gateway's stage metrics (AWS/ApiGateway: ApiId, Stage), for the
+# availability alarm and the dashboard (step 27).
+output "api_id" {
+  value = aws_apigatewayv2_api.api.id
+}
+
+output "stage_name" {
+  value = aws_apigatewayv2_stage.default.name
+}

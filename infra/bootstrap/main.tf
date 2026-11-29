@@ -391,6 +391,18 @@ data "aws_iam_policy_document" "deploy" {
     resources = ["arn:aws:cloudwatch:${local.region}:${local.account}:alarm:${local.p}-*"]
   }
 
+  # The SLO dashboard (step 27). Dashboards are global: their ARN has no Region, so the
+  # alarm statement above doesn't cover them.
+  statement {
+    sid = "Dashboards"
+    actions = [
+      "cloudwatch:GetDashboard",
+      "cloudwatch:PutDashboard",
+      "cloudwatch:DeleteDashboards",
+    ]
+    resources = ["arn:aws:cloudwatch::${local.account}:dashboard/${local.p}-*"]
+  }
+
   statement {
     sid       = "AlarmTopics"
     actions   = ["sns:*"]

@@ -2,6 +2,47 @@
 
 Changes to `docs/SPEC.md` that were agreed after it was written. Newest first. Format: date, decision, why.
 
+## 2026-11-29: Step 27, SLO dashboard and alarms
+
+- **Five new alarms** (Chetan, 2026-11-29), in `infra/modules/observability/slo_alarms.tf`, on SNS topic `ragdp-alerts` with OK emails too, like the DLQ alarm. Missing data is `notBreaching` everywhere, because the API is idle most of the day:
+
+  | Alarm | Source | Rule |
+  | --- | --- | --- |
+  | `ragdp-api-availability-burn` | API Gateway stage `5xx` / `Count` | > 7.2% in 2 of 3 five-minute periods with at least 10 requests; in a quieter period, 3 or more 5xx |
+  | `ragdp-retrieve-p95` | EMF `Latency{retrieve}` | p95 > 400 ms, 3 five-minute periods in a row, each with at least 20 requests |
+  | `ragdp-query-p95` | EMF `Latency{query}` | p95 > 8 s, the same |
+  | `ragdp-ingest-freshness-p95` | EMF `IngestFreshness` | p95 > 120 s in a 15-minute period |
+  | `ragdp-worker-errors` | `AWS/Lambda Errors`, worker | at least 1 error in 2 of 4 fifteen-minute periods |
+
+- **Availability is a burn-rate alarm on API Gateway's numbers, not EMF's.**
+  - 99.5% a month leaves an error budget of 0.5% of requests. 7.2% is a 14.4x burn, which would spend the month's budget in about 2 days (30 / 14.4). That's the usual "fast burn" page from Google's SRE workbook.
+  - API Gateway counts what EMF can't: a crash, a timeout, a failed cold start (DECISIONS 2026-11-25, "Step 25"). Its `Count` includes 401s and 429s, which count as served, not as outages.
+  - **At least 10 requests per period**, as `IF(requests >= 10, ...)`, so 1 failure out of 1 request doesn't read as 100%.
+  - **In a quieter period, 3 or more 5xx count as a breach** (review finding). Without it, a total outage at this traffic (a few requests every 5 minutes, all failing) would never alert. 3 of fewer than 10 is at least 30% failing: an outage, not noise. It stays out of busy periods, where the rate rule decides.
+  - **2 of 3 periods,** so one bad 5 minutes doesn't alert (step 26's cold-Neon burst was 12 failures in 3,700, 0.3%, well under it anyway).
+  - **Rejected:** the workbook's two-window version (1 hour and 5 minutes, joined by a composite alarm). It's a second alarm plus $0.50 a month for the composite, and at this traffic it doesn't add much over 2 of 3.
+- **Latency alarms compare in-Lambda numbers with SPEC's client-side targets.** The EMF `Latency` metric leaves out the client's internet hop (about 115 ms at the median in step 26). So when the server alone is over the target, the client is too. The cost: a breach caused only by the network goes unseen.
+  - **Rejected:** a lower in-Lambda threshold (say 285 ms = 400 minus the measured hop). The hop depends on where the client is, and this one was measured from one laptop.
+  - **3 periods in a row** (15 minutes), so one slow request doesn't alert.
+  - **Only periods with at least 20 samples count** (review finding), as `IF(samples >= 20, lat_p95, 0)` over the metric's `SampleCount` and `p95`. A p95 means 1 request in 20, so with fewer samples it's just the slowest request. Without the gate, a client calling every 5 or 6 minutes (each call paying a Neon wake-up) would alert while the warm SLO was met. The cost: below 20 requests per 5 minutes the latency alarms are blind, and the dashboard is the place to look. Each alarm now reads two metrics.
+  - **Rejected:** CloudWatch's own `evaluate_low_sample_count_percentiles = "ignore"`. It keeps the alarm's last state through low-sample periods, so an alarm in ALARM would stay there through idle hours instead of returning to OK. Its cut-off is also CloudWatch's, not one written in the repo.
+- **Freshness: one 15-minute window, no sample gate.** Uploads come in batches. The metric only counts documents up to 20 pages, which is the SLO's population (step 25). A single document over 120 s in a quiet window alerts; at this volume, that's the only signal there is (`evaluate_low_sample_count_percentiles = "evaluate"`).
+- **Worker errors: at least 1 in 2 of 4 fifteen-minute periods.** A worker error is a transient failure raised so SQS retries it (permanent ones go to the DLQ without an error, `worker/handler.py`). One is normal. Repeated ones mean Bedrock or Neon is down.
+  - **SQS redelivers a message only after its visibility timeout, 30 minutes** (`modules/ingest`). So one failing document errors at about 0, 30 and 60 minutes, and reaches the DLQ at about 90. Two errors 30 to 35 minutes apart always land in different periods inside one 4-period window. So the alarm fires at the second failure, about an hour before the DLQ alarm.
+  - **Rejected:** "3 or more in 15 minutes", the first version (review finding). With 30 minutes between retries, it could only fire when three different documents failed together.
+  - **Rejected:** any single error. One Bedrock throttle that the retry gets past would email.
+- **Dashboard `ragdp-slo`** (`dashboard.tf`): four rows of three widgets. Latency per route, with its target line; cold starts; 5xx rate with the budget and alarm lines; requests, 4xx and 5xx; 429s; freshness; DLQ depth; worker invocations and errors; Lambda concurrency and throttles; cache hits and degraded answers; and the status of all six alarms.
+  - **Cold starts come from Logs Insights** (`REPORT` lines with `@initDuration`), because `InitDuration` isn't a CloudWatch metric. Step 25 said it would sit next to `Latency`, since a cold start is outside that metric.
+  - **429s come from the access log,** because API Gateway's `4xx` metric doesn't separate a throttle from a 401.
+- **The deploy role needs a new statement, `Dashboards`** (`infra/bootstrap`): `GetDashboard`, `PutDashboard` and `DeleteDashboards` on `arn:aws:cloudwatch::905418224080:dashboard/ragdp-*`. Dashboards are global, so their ARN has no Region and the existing `alarm:ragdp-*` statement doesn't cover them. Chetan applies bootstrap before prod; a deploy from `main` before that fails on `PutDashboard`.
+- **Cost: about $0.80 a month.** That's $0.10 per alarm per metric, and the availability and both latency alarms read two metrics each. Up to 3 dashboards are free. The two Logs Insights widgets are billed per GB scanned when the dashboard is viewed, a fraction of a cent here.
+- **Rejected: CloudWatch Application Signals SLOs.** They need the CloudWatch agent or ADOT next to the existing Honeycomb export, and they're billed separately. Plain alarms on the step 25 metrics answer the same questions.
+- **Proving an alarm fires: one real data point** (Chetan, 2026-11-29). `put-metric-data` writes 600 s to `ragdp / IngestFreshness`, so the real alarm evaluates the real metric and emails through SNS. It needs no code change and no apply (`docs/runbooks/slo-alarms.md`).
+  - **Rejected:** `set-alarm-state`, which proves the SNS action but not the threshold; and lowering a threshold with `-var`, which takes two more applies.
+  - **The fake point stays in the freshness history:** 600 s, sent at **2026-11-29 17:51:09 UTC**, in the 17:37 to 17:52 UTC period. Ignore it when reading freshness for that day.
+  - **Result:** `ALARM` at 17:52:01 UTC and `OK` at 18:37:01, each with a successful SNS action (`docs/runbooks/slo-alarms.md`, "Results").
+- **Finding: a 1-period alarm stays in ALARM for 3 periods after its data stops.** When data is missing, CloudWatch evaluates a range longer than the alarm's periods, and a real breaching point inside it outranks `notBreaching` (AWS: "Configuring how CloudWatch alarms treat missing data"; the docs give no range for one period). Measured here, the freshness alarm stayed in ALARM 45 minutes, 3 × 15. That's fine for freshness: one slow document gives one ALARM email and one OK email 45 minutes later. A shorter period would clear sooner (the AWS docs suggest that), but uploads come in batches, and a 5-minute window would split them.
+
 ## 2026-11-28: Step 26, k6 load tests
 
 - **Three scripts sharing `load/lib.js`** (Chetan, 2026-11-28): `retrieve_ramp.js`, `query_mix.js` and `throttle_check.js`. Commands: `docs/runbooks/load-test.md`, section 4. Results: `load/results/`, one JSON per run (the k6 summary, plus what `scripts/loadtest.py report` adds from CloudWatch).
