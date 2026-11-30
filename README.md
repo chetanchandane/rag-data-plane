@@ -1,6 +1,63 @@
 # rag-data-plane
 
-The data plane for `rag-control-plane`: a multi-tenant RAG ingestion and retrieval API on AWS (Lambda, S3, SQS, API Gateway) with Postgres + pgvector on Neon. Tenant and role isolation is enforced by Postgres row-level security, and the design is in [`docs/SPEC.md`](docs/SPEC.md), with agreed changes in [`docs/DECISIONS.md`](docs/DECISIONS.md).
+The data plane for `rag-control-plane`: a multi-tenant RAG ingestion and retrieval API on AWS (Lambda, S3, SQS, API Gateway), with Postgres + pgvector on Neon. Tenant and role isolation is enforced by Postgres row-level security, not by application code. The design is in [`docs/SPEC.md`](docs/SPEC.md), every agreed change since in [`docs/DECISIONS.md`](docs/DECISIONS.md), and what breaks first at 100x in [`docs/at-100x.md`](docs/at-100x.md).
+
+## Measured
+
+| What | Result | Where |
+| --- | --- | --- |
+| Cross-tenant or cross-role leaks | **0** in 1,140 requests (6 personas × 190 questions), in CI on every push | [Leak matrix](#leak-matrix) |
+| `/v1/retrieve` p95, warm, client-side | **261 ms** (target < 400 ms), 0 errors in 3,700 requests | [Load test](#load-test) |
+| `/v1/query` p95, uncached | **4.92 s** (target < 8 s) | [Load test](#load-test) |
+| Answer quality | context recall 98.0%, faithfulness 99.6%, citation validity 98.0%, 30 / 30 unanswerable refused | [Eval baseline](#eval-baseline) |
+| Failure handling | every row of the chaos table passes: worker killed mid-ingest, duplicates, out-of-order versions, reranker / LLM / DB faults | [Resilience](#resilience) |
+| Scale | exact vector search holds the latency target up to at most about 27k chunks per tenant (an upper bound: the probe's texts were short); HNSW: 23 ms p95 at 25k, recall@50 0.974 | [Scale probe](#scale-probe) |
+| Cost | $1.31 per 1,000 queries at 68% cache hits; retrieval alone $0.0036 per 1,000 | [Load test](#load-test) |
+
+## Architecture
+
+```mermaid
+flowchart LR
+  subgraph aws [AWS us-east-2]
+    APIGW["API Gateway HTTP API<br/>JWT authorizer, throttle"] --> API["api Lambda<br/>FastAPI + Mangum"]
+    S3[("S3 raw bucket")] -->|Object Created| EB[EventBridge rule]
+    EB -->|IngestJob| Q[SQS ingest queue]
+    Q --> W["ingest-worker Lambda<br/>parse, chunk, embed, activate"]
+    Q -->|3 failed receives| DLQ[SQS DLQ]
+    W -->|permanent error| DLQ
+    DLQ --> CW["CloudWatch<br/>EMF metrics, SLO alarms"]
+    CW --> SNS[SNS email]
+    API -. delete jobs .-> Q
+    BR["Bedrock<br/>Titan embeddings, Nova 2 Lite, Qwen3"]
+    SSM[SSM Parameter Store]
+  end
+
+  ISS["Token issuer: scripts/issuer.py today,<br/>rag-control-plane later; JWKS on CloudFront"] -. JWT .-> C[Client]
+  C -->|Bearer JWT| APIGW
+  C -->|"presigned PUT, SHA-256 checked by S3"| S3
+  APIGW -. verifies with JWKS .-> ISS
+  API --> BR
+  W --> BR
+  API --> CO[Cohere Rerank]
+  API --> PG
+  W --> PG
+  PG[("Neon Postgres + pgvector<br/>RLS: app_api, app_ingest")]
+  API -. secrets .-> SSM
+  W -. secrets .-> SSM
+```
+
+- **Query path:** the JWT authorizer verifies the token. The API sets `app.tenant_id` and `app.role_level` transaction-locally from the verified claims, checks the cache, embeds the query, runs one hybrid (vector + full-text, RRF) SQL query under RLS, then reranks. It abstains below a score threshold, or calls the LLM and validates every quote against the source.
+- **Ingest path:** S3's checksum-checked upload triggers a job. The worker claims the version with a lease, verifies its SHA-256, and inserts chunks idempotently. It activates the new version forward-only, so a job can be delivered twice, crash halfway or arrive out of order.
+- Every AWS resource is in Terraform (`infra/`), and a push to `main` deploys through GitHub OIDC. Traces go to Honeycomb.
+
+## Quick start
+
+```bash
+git clone https://github.com/chetanchandane/rag-data-plane.git && cd rag-data-plane
+./scripts/setup.sh
+```
+
+The script needs only [uv](https://docs.astral.sh/uv/). It installs Python 3.12 and the locked dependencies, creates `.env` from `.env.example`, runs `ruff`, and runs the unit tests (558 today). No AWS, Neon or API keys are needed, since unit tests mock every paid or remote dependency. Database, leak-matrix, eval and paid tests are opt-in markers (`CLAUDE.md`, "Commands"). Deploying needs an AWS account and a Neon project: [`infra/envs/prod/README.md`](infra/envs/prod/README.md).
 
 ## Leak matrix
 
@@ -72,3 +129,16 @@ k6 against the deployed API as a load-test tenant holding the same 12 FDA guidan
 - **The slow tail is citation retries.** All 8 degraded answers, and all 6 over 10 s, were the backup model answering after the primary's quotes failed the check.
 - **Cold start:** in the first seconds after Neon woke, 12 requests on 31 new Lambdas ran past the 2 s statement timeout and got a 503 with `Retry-After`. Recorded, not yet fixed.
 - **Throttle:** 20 requests/s for 30 s against the stage limit (10/s, burst 20) got 330 answers and 270 × 429, and the Lambda ran 330 times: a throttled request never reaches it.
+
+## Scale probe
+
+The production recall SQL for one tenant at 10k, 25k and 50k chunks, on a throwaway Neon branch, under RLS as `app_api` (`scripts/scale_probe.py`, DECISIONS 2026-11-29 "Step 28"). The synthetic chunks mix two real ones, the questions are the golden set's real embeddings, and timings are server-side.
+
+| Chunks | Exact scan p95 | HNSW (halfvec, iterative scan) p95 | HNSW recall@50 |
+| ---: | ---: | ---: | ---: |
+| 451 | 4.6 ms | | |
+| 10k | 49 ms | 10 ms | 0.988 |
+| 25k | 121 ms | 23 ms | 0.974 |
+| 50k | 389 ms | not built (Neon's 0.5 GB storage cap) | |
+
+Exact scan uses up the `/v1/retrieve` target's headroom at **about 27k to 30k probe chunks per tenant**. That's an upper bound for real chunks, which are about twice the size of the probe's rows. The cost per chunk doubles once the rows outgrow shared_buffers, and each vector read goes through out-of-line (TOAST) storage. What breaks first at 100x, the signal for each and the change: [`docs/at-100x.md`](docs/at-100x.md).

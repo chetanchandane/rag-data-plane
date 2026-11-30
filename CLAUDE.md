@@ -55,6 +55,7 @@ Follow SPEC: Infrastructure, "Repository layout". Create folders when a step nee
 ## Commands
 
 ```bash
+./scripts/setup.sh                    # fresh clone to passing unit tests: uv sync, .env from .env.example, ruff, pytest
 uv sync                               # install deps
 uv run ruff check . && uv run ruff format .
 uv run pytest                         # unit tests (no network)
@@ -202,7 +203,7 @@ Same rules as before (DECISIONS 2026-11-25, "Slice 4 step list"). SLO targets co
   *Done when:* `plan` is clean after the apply, and a deliberately breached threshold fires an alarm email.
 - [x] **28. Scale probe.** On a throwaway Neon branch, recall SQL latency at 10k, 25k and 50k chunks with synthetic vectors (Neon's free plan caps storage at 0.5 GB), exact scan against HNSW with iterative scan, under RLS as `app_api`. Free: no Titan.
   *Done when:* the numbers are committed and show where exact scan crosses the `/v1/retrieve` p95 target.
-- [ ] **29. "At 100x" note and README.** `docs/at-100x.md`, one page: for each item in SPEC's list, what breaks first, the signal that shows it, and the change, with steps 26 and 28's numbers. The README leads with an architecture diagram (Mermaid), the measured numbers and a one-command setup (`scripts/setup.sh`: a fresh clone to passing unit tests), and its eval table is brought up to date.
+- [x] **29. "At 100x" note and README.** `docs/at-100x.md`, one page: for each item in SPEC's list, what breaks first, the signal that shows it, and the change, with steps 26 and 28's numbers. The README leads with an architecture diagram (Mermaid), the measured numbers and a one-command setup (`scripts/setup.sh`: a fresh clone to passing unit tests), and its eval table is brought up to date.
   *Done when:* every Slice 4 box in SPEC: Slices is ticked.
 
 <!-- BEGIN AWS Agent Toolkit rules -->

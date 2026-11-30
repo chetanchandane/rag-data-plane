@@ -2,6 +2,37 @@
 
 Changes to `docs/SPEC.md` that were agreed after it was written. Newest first. Format: date, decision, why.
 
+## 2026-11-29: Step 29, "At 100x" note and README
+
+- **"100x" is defined at the top of `docs/at-100x.md`.** On the data side, one tenant's corpus goes from 451 chunks to about 45,000. On the traffic side, the load test's peaks go from 20 to 2,000 retrieve requests/s and from 2 to 200 query requests/s. Without a stated baseline, "what breaks first" has no answer.
+- **The note marks every number as measured (step 26 or 28) or projected (arithmetic shown inline).**
+  - Little's law for Lambda concurrency.
+  - Bytes per real chunk (13.0 KB with TOAST and indexes, measured on eval) for the storage cap.
+  - 448 pages in 54 s at a worker concurrency of 2 (step 24) for the ingest backlog.
+  - **Neon's Free plan limits come from Neon's docs:** 100 CU-hours a month per project, a 0.5 GB storage cap shared by every branch, and a pooler limit of 10,000 client connections. The docs disagree in places, so they're quoted as "Neon's docs".
+- **Items are ordered by what breaks first, not in SPEC's order.**
+  - **Exact vector scan** breaks at about 27k probe chunks at most, and sooner for real chunks, which are twice the size.
+  - **Postgres CPU:** 2 CU at most on the Free plan, about 430 requests/s at today's size and about 6/s at 45k chunks with exact scan.
+  - **The Free plan's storage** fills at about 30k real chunks, or about 25k with an HNSW index. Its compute hours run out with steady traffic of any volume, about day 16 at 0.25 CU.
+  - **Titan's quota** is 6,000 requests a minute, about 100/s.
+  - **Then** the worker backlog, LLM cost, the cache and per-instance breakers.
+- **Two items SPEC's list doesn't have, added from review findings** (checked against the repo): Postgres CPU, and external quotas (Titan, plus the LLM and Cohere limits, which weren't checked). Postgres CPU goes in SPEC's existing "Neon free compute" bullet, with the wording widened. Titan stays a note item.
+- **Signals are honest about lag.** `ragdp-retrieve-p95` reads in-Lambda latency, so it fires near 42k chunks, not at the 27k client-side crossing. The note names the `sql_recall` span (p95 over about 140 ms) as the earlier signal.
+- **The vector-search change it recommends is HNSW on `embedding::halfvec(1024)` with iterative scan,** the only option step 28 measured. Partitioning by tenant is listed as not measured. The note carries step 28's two traps over: `ef_search` against `LIMIT 50`, and casting only on the index path.
+- **Two of SPEC's numbers are corrected from step 28's measurements, with no design change:**
+  - the schema comment's "exact search is fast below ~50k chunks" becomes "up to at most about 27k chunks per tenant", marked as an upper bound measured with short texts;
+  - the "At 100x" list's "past roughly 100k chunks" becomes "past at most about 27k chunks per tenant";
+  - its "Neon free compute" bullet now names CPU, storage and compute hours.
+
+  SPEC's "When needed" line now points at the note instead of giving an fp32 HNSW statement.
+- **README:**
+  - **It leads with a "Measured" table, a Mermaid architecture diagram and a quick start.** The existing sections follow, plus a short "Scale probe" section.
+  - **The eval table is unchanged.** It already shows the latest baseline, `eval/results/2026-11-25_ce7f4b49934f.json`, which `eval/gate.json` uses, and its numbers were checked against that file.
+  - **The diagram wasn't rendered locally.** The Mermaid CLI needs a headless Chromium; GitHub renders it on view.
+- **`scripts/setup.sh`** (as planned 2026-11-25): checks that uv is installed, then `uv sync`, `.env` from `.env.example` (never overwriting one), `ruff check` and `pytest`.
+  - **Checked on a fresh `git clone` in a scratch folder**, run under `env -i` with only `HOME` and `PATH`: 558 passed, 136 deselected. So no credential from this machine's shell is needed.
+- **Slice 4's boxes in SPEC are all ticked.** The k6 box was earned in step 26: retrieval and end-to-end are reported separately in `load/results/` and the README.
+
 ## 2026-11-29: Step 28, scale probe
 
 - **What it measures:** the production recall SQL (`api.retrieval.HYBRID_SQL`) for one tenant at 10k, 25k and 50k chunks, run as `app_api` under RLS.

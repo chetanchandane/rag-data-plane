@@ -148,8 +148,10 @@ CREATE TABLE feedback (
 
 CREATE INDEX chunks_acl ON chunks (tenant_id, min_role_level);
 CREATE INDEX chunks_fts ON chunks USING gin (fts);
--- No ANN index in v1: exact search is fast below ~50k chunks and never loses recall to filters.
--- When needed: CREATE INDEX ... USING hnsw (embedding vector_cosine_ops); SET hnsw.iterative_scan = relaxed_order;
+-- No ANN index in v1: exact search never loses recall to filters, and stays under the
+-- /v1/retrieve p95 target up to at most about 27k chunks per tenant (measured with short texts, so an upper
+-- bound; DECISIONS 2026-11-29, "Step 28").
+-- When needed: HNSW with iterative scan; what step 28 measured and its traps are in docs/at-100x.md.
 ```
 
 **RLS policies**
@@ -646,10 +648,10 @@ Queue and worker tests run against the deployed stack with a dedicated test tena
 | Ingestion freshness | 95% of documents up to 20 pages indexed within 2 minutes of upload |
 | Cross-tenant or cross-role leaks | 0 |
 
-**"At 100x" note** (one page in the repo). For each item: what breaks first, the signal that shows it, and the change.
+**"At 100x" note** (one page in the repo: [`docs/at-100x.md`](at-100x.md)). For each item: what breaks first, the signal that shows it, and the change.
 
-- Exact vector scan past roughly 100k chunks: HNSW with iterative scan, or partition by tenant.
-- Postgres connections and Neon free compute: paid tier or RDS with RDS Proxy.
+- Exact vector scan past at most about 27k chunks per tenant (step 28): HNSW with iterative scan, or partition by tenant.
+- Postgres connections and Neon free compute (CPU, storage, compute hours): paid tier or RDS with RDS Proxy.
 - Worker concurrency of 2 and embedding rate limits: raise concurrency, add per-tenant queues so one tenant can't starve others.
 - Per-instance circuit breakers: shared breaker state.
 - Postgres as cache: Redis.
@@ -690,10 +692,10 @@ Post: what the API does when the reranker or the LLM goes down.
 
 ### Slice 4: Scale evidence (2 days)
 
-- [ ] k6 results committed, with retrieval and end-to-end numbers reported separately
+- [x] k6 results committed, with retrieval and end-to-end numbers reported separately
 - [x] SLO dashboard and alarms live
-- [ ] "At 100x" note written
-- [ ] README leads with the architecture diagram, measured numbers and one-command setup
+- [x] "At 100x" note written
+- [x] README leads with the architecture diagram, measured numbers and one-command setup
 
 Post: the load test numbers and what would break first at 100x.
 
