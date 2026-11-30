@@ -2,6 +2,60 @@
 
 Changes to `docs/SPEC.md` that were agreed after it was written. Newest first. Format: date, decision, why.
 
+## 2026-11-29: Step 28, scale probe
+
+- **What it measures:** the production recall SQL (`api.retrieval.HYBRID_SQL`) for one tenant at 10k, 25k and 50k chunks, run as `app_api` under RLS.
+  - **Exact scan** is the SQL unchanged.
+  - **HNSW** is the same SQL with the dense branch ordered by `embedding::halfvec(1024)`, plus `hnsw.iterative_scan = relaxed_order` and `hnsw.ef_search = 100`.
+  - Script: `scripts/scale_probe.py`. Results: `load/results/2026-11-30_41c1de2_scale_probe.json`, run 2026-11-30 03:07 to 03:53 UTC on Neon Postgres 18.7, pgvector 0.8.7, 0.25 to 2 CU (the project's defaults, the same as production).
+- **A throwaway branch of `eval`, made through the Neon API** (Chetan, 2026-11-29). `create-branch` and `delete-branch` are separate subcommands, and the branch expires by itself after 24 hours.
+  - It inherits the roles, the passwords and tenant A's 451 real chunks.
+  - `run` refuses any branch not named `scale-probe-*` and any endpoint that belongs to another branch.
+  - The branch was deleted straight after the run.
+  - `NEON_PROJECT_ID` (not secret) joins `.env.example`.
+- **Storage is the constraint** (Chetan: the Free plan's cap is 0.5 GB). The cap is shared by every branch of the project, production included, and at the cap every write fails (Neon docs, plans and Free-plan FAQ). So:
+  - **The HNSW index is on halfvec** (Chetan, 2026-11-29), half the size of an fp32 one: 66.5 MB at 25k. An fp32 index at 50k would have taken the branch to about 480 MB.
+  - **50k is exact scan only** (Chetan, 2026-11-29): 328 MB without the index. HNSW is measured at 10k and 25k.
+  - **The probe text is 300 characters.** Real chunks would make 50k rows about 500 MB before any index (measured on eval: vector 4.1 KB, text 1.5 KB, tsvector 2.0 KB per row). So the lexical branch is understated.
+  - **`run` stops before any write that would take the branch past `--max-mb`** (360). It projects from the bytes per chunk it measured on its own first load (about 6.4 KB).
+- **Synthetic chunks mix two real ones** (Chetan, 2026-11-29): `w*a + (1-w)*b` of two random tenant-A vectors, with w from 0.3 to 0.7, plus noise of norm 0.2, renormalized. The text is the heavier source's.
+  - **Rejected: one real vector plus noise.** That was the first run. With about 55 near-copies of each of 451 vectors, a question's exact top 50 was copies of only 1.85 chunks on average. HNSW's recall@50 at 25k fell to 0.42, which says something about that data, not about HNSW. That run was discarded and isn't committed. Its exact-scan times matched the second run's to within 1 ms at 10k and 25k, as they should: exact scan reads every row, whatever the data looks like.
+  - **Rejected: uniform random vectors.** They have no clusters at all, which is the worst case for HNSW and unlike any real corpus.
+  - **Realism check, in the results:** the mean cosine of each question's nearest chunk is 0.628 on the real 451 chunks and 0.628 to 0.647 on the synthetic sizes.
+- **Questions:** all 190 golden, unanswerable and extraction questions, with their committed Titan embeddings. No paid call.
+- **Timing is server-side:** the execution time from `EXPLAIN (ANALYZE, TIMING OFF)`. A warm-up pass of 20 questions comes first, then every question once, one at a time.
+  - **Rejected: timing on the client.** It adds the laptop's network to every number, and that isn't what grows with N.
+  - Every run records the plan's scan nodes, so a number can always be matched to the path that produced it.
+- **Two recall numbers, exact against HNSW for the same question:**
+  - the dense top 50 (the index's own quality);
+  - the hybrid SQL's final top 30 (what `/v1/retrieve` returns).
+
+  The second exists because for a role-1 caller the planner picks `chunks_acl` over HNSW, so the dense-only query and the real query can run different plans.
+- **`app_owner` is used only for `CREATE INDEX`, `DROP INDEX` and `ANALYZE` on the probe branch** (Chetan, 2026-11-29). It's DDL, like a migration, and goes through psycopg like the migrations do. All data and queries go through `app_ingest` and `app_api`. Rows are inserted with `INSERT`, because Postgres refuses `COPY FROM` on a table with row-level security.
+- **Results** (SQL p95 in ms, server-side; role 3 sees all of the probe tenant's chunks, role 1 sees 10%):
+
+  | Chunks | Exact, role 3 | Exact, role 1 | HNSW, role 3 | HNSW recall@50 / top-30 overlap | Index build |
+  | --- | --- | --- | --- | --- | --- |
+  | 451 (tenant A) | 4.6 | | | | |
+  | 10k | 49.1 | 4.6 | 10.2 | 0.988 / 0.993 | 5.8 s, 27 MB |
+  | 25k | 121.1 | 10.8 | 23.2 | 0.974 / 0.980 | 14.1 s, 67 MB |
+  | 50k | **388.5** (p50 362, max 662) | 22.7 | not measured (storage) | | |
+
+- **Where exact scan crosses the target: about 27,000 chunks** (`crossing` in the results). Step 26's warm p95 from the client was 261 ms at 451 chunks, which leaves 139 ms of extra SQL time under the 400 ms target. Exact scan uses that up between the measured 25k (121 ms) and 50k (389 ms); straight-line interpolation gives 27.1k.
+  - If the cost per chunk stays at 25k's slope until the cache knee below (about 33k), the real crossing is nearer 30k. **27k to 30k is the honest range.**
+  - At 50k the SQL alone takes 389 ms, so the projected client p95 is about 645 ms.
+  - **SPEC's "exact search is fast below ~50k chunks" (schema comment) and "past roughly 100k chunks" (At 100x) are both wrong for this compute.** That's for step 29 to correct; this step doesn't change SPEC.
+  - **Rejected: a least-squares line through every point,** the first version. The 50k point isn't on the line, so the fit put the crossing at 21.7k, below the measured 25k that was still under the limit.
+- **Why exact scan costs what it does (measured on the 50k branch):**
+  - **`embedding` uses `EXTERNAL` storage** (`attstorage = 'e'`, out-of-line TOAST). At 50k the heap is 39 MB and the TOAST table 264 MB. Each row's 4.1 KB vector sits in about 3 TOAST chunks, so every distance costs a TOAST index lookup plus 3 page reads: about 227,000 buffer accesses per query, roughly 4.5 per row. That's the cost per row even when everything is cached.
+  - **Past shared_buffers (230 MB), the cost per chunk doubles:** 4.8 ms per 1k chunks up to 25k (173 MB), 10.7 ms per 1k from 25k to 50k (328 MB). At 50k, 16% of block accesses were reads (`EXPLAIN (ANALYZE, BUFFERS)`, 6 questions), served from Neon's local file cache (1.46 GB at this compute size) instead of shared memory.
+- **Other findings:**
+  - **`hnsw.ef_search` defaults to 40, but the dense branch asks for `LIMIT 50`.** Without iterative scan, HNSW returns at most 40 rows. The probe sets 100.
+  - **The RLS role filter works for exact scan:** a role-1 caller (10% visible) gets an index scan on `chunks_acl`, 22.7 ms at 50k.
+  - **For role 1 the planner picks `chunks_acl` over HNSW by itself.** The halfvec variant on that plan is slower (15.2 against 10.8 ms at 25k), because it casts every visible row's vector before computing distance. An HNSW change should cast only where the index is used, or store the column as halfvec.
+  - **Every statement finished under the API's 2 s statement timeout.**
+- **Cost:** $0. Neon compute for about 1.5 hours, both runs, out of the project's 100 CU-hours a month.
+
 ## 2026-11-29: Step 27, SLO dashboard and alarms
 
 - **Five new alarms** (Chetan, 2026-11-29), in `infra/modules/observability/slo_alarms.tf`, on SNS topic `ragdp-alerts` with OK emails too, like the DLQ alarm. Missing data is `notBreaching` everywhere, because the API is idle most of the day:

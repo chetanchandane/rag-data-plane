@@ -75,6 +75,9 @@ PYTHONPATH=services uv run python scripts/loadtest.py ingest --api-url "$API_URL
 TOKEN=$(PYTHONPATH=services uv run python scripts/loadtest.py token) k6 run -e API_URL="$API_URL" load/smoke.js   # 10-request smoke run (docs/runbooks/load-test.md)
 k6 run -e API_URL="$API_URL" -e TOKEN="$TOKEN" -e RUN=<date>_<sha>_retrieve_ramp_warm load/retrieve_ramp.js   # step 26 runs: retrieve_ramp, query_mix (about $0.65), throttle_check (runbook section 4)
 PYTHONPATH=services uv run python scripts/loadtest.py report load/results/<run>.json --api-url "$API_URL"   # CloudWatch numbers + cost into a run's results file
+uv run python scripts/scale_probe.py create-branch   # step 28: a throwaway scale-probe-* Neon branch of eval (free)
+PYTHONPATH=services uv run python scripts/scale_probe.py run   # recall SQL at 10k/25k/50k, exact vs HNSW; results in load/results/
+uv run python scripts/scale_probe.py delete-branch   # right after: the branch counts against the project's 0.5 GB
 terraform -chdir=infra/envs/prod fmt -recursive && terraform -chdir=infra/envs/prod validate
 ```
 
@@ -83,7 +86,8 @@ terraform -chdir=infra/envs/prod fmt -recursive && terraform -chdir=infra/envs/p
 ```bash
 NEON_ADMIN_URL=         # Neon default owner, dev branch direct endpoint; db/bootstrap.py only
 NEON_DEV_ENDPOINT_ID=   # e.g. ep-sparkling-heart-bdl5i7aa; bootstrap refuses any other endpoint
-NEON_API_KEY=           # optional, project-scoped: Neon API for debugging CI; no code reads it
+NEON_API_KEY=           # optional, project-scoped: Neon API for debugging CI and scripts/scale_probe.py
+NEON_PROJECT_ID=        # optional, not secret (the GitHub variable): scripts/scale_probe.py
 DATABASE_URL_OWNER=     # migrations only
 DATABASE_URL_API=       # app_api role, pooled endpoint
 DATABASE_URL_INGEST=    # app_ingest role, pooled endpoint
@@ -196,7 +200,7 @@ Same rules as before (DECISIONS 2026-11-25, "Slice 4 step list"). SLO targets co
   *Done when:* both runs are committed, the throttle is back to 10/20 with `plan` clean, and SPEC's SLO targets are confirmed or revised in DECISIONS.
 - [x] **27. SLO dashboard and alarms.** Terraform: a CloudWatch dashboard (p95 per route, availability, freshness, DLQ depth, concurrency, throttles) and alarms on the confirmed targets to the existing SNS topic. Chetan applies.
   *Done when:* `plan` is clean after the apply, and a deliberately breached threshold fires an alarm email.
-- [ ] **28. Scale probe.** On a throwaway Neon branch, recall SQL latency at 10k, 25k and 50k chunks with synthetic vectors (Neon's free plan caps storage at 0.5 GB), exact scan against HNSW with iterative scan, under RLS as `app_api`. Free: no Titan.
+- [x] **28. Scale probe.** On a throwaway Neon branch, recall SQL latency at 10k, 25k and 50k chunks with synthetic vectors (Neon's free plan caps storage at 0.5 GB), exact scan against HNSW with iterative scan, under RLS as `app_api`. Free: no Titan.
   *Done when:* the numbers are committed and show where exact scan crosses the `/v1/retrieve` p95 target.
 - [ ] **29. "At 100x" note and README.** `docs/at-100x.md`, one page: for each item in SPEC's list, what breaks first, the signal that shows it, and the change, with steps 26 and 28's numbers. The README leads with an architecture diagram (Mermaid), the measured numbers and a one-command setup (`scripts/setup.sh`: a fresh clone to passing unit tests), and its eval table is brought up to date.
   *Done when:* every Slice 4 box in SPEC: Slices is ticked.

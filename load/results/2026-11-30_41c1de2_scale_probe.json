@@ -1,0 +1,229 @@
+{
+  "run": "2026-11-30_41c1de2_scale_probe",
+  "code": "41c1de2 plus scripts/scale_probe.py before its commit (Step 28); the review fixes after the run changed guards and labels, not what was measured",
+  "started_at": "2026-11-30T03:07:40+00:00",
+  "neon": {
+    "branch": "scale-probe-20261130-0307",
+    "parent": "eval",
+    "compute_cu": "0.25-2",
+    "postgres": "18.7 (3190d2f)",
+    "pgvector": "0.8.7"
+  },
+  "method": {
+    "timing": "EXPLAIN (ANALYZE, TIMING OFF) execution time, server-side, warm",
+    "questions": 190,
+    "warmup_questions": 20,
+    "sql": "api.retrieval.HYBRID_SQL (exact); the same with the dense branch on embedding::halfvec(1024) (hnsw)",
+    "hnsw_index": "CREATE INDEX chunks_embedding_hnsw_probe ON chunks USING hnsw ((embedding::halfvec(1024)) halfvec_cosine_ops)",
+    "hnsw_settings": {
+      "hnsw.ef_search": "100",
+      "hnsw.iterative_scan": "relaxed_order"
+    },
+    "synthetic_chunks": "w*a + (1-w)*b of two random tenant-A chunks, w in (0.3, 0.7), + Gaussian noise (norm 0.2), renormalized; the heavier one's first 300 chars",
+    "role_split": "a role-1 caller sees 10% of the probe tenant's chunks",
+    "recall": "exact vs HNSW for the same question: the dense top 50, and the hybrid's final top 30",
+    "hnsw_max_chunks": 25000
+  },
+  "baseline": {
+    "tenant": "A",
+    "chunks": 451,
+    "role3_exact": {
+      "n": 190,
+      "p50_ms": 3.47,
+      "p95_ms": 4.58,
+      "max_ms": 6.41,
+      "over_api_timeout": 0,
+      "scans": [
+        "Subquery Scan > Subquery Scan > Subquery Scan > Seq Scan > Bitmap Heap Scan > Bitmap Index Scan on chunks_doc_id_version_chunk_index_key > Subquery Scan > Seq Scan > Bitmap Heap Scan > Bitmap Index Scan on chunks_doc_id_version_chunk_index_key > Index Scan on chunks_pkey"
+      ],
+      "uses_hnsw": false
+    },
+    "neighbours": {
+      "rank1_cosine": 0.628,
+      "rank50_cosine": 0.335
+    }
+  },
+  "sizes": [
+    {
+      "chunks": 10000,
+      "db_mb_after_load": 78.5,
+      "neighbours": {
+        "rank1_cosine": 0.628,
+        "rank50_cosine": 0.517
+      },
+      "role3_exact": {
+        "n": 190,
+        "p50_ms": 44.85,
+        "p95_ms": 49.13,
+        "max_ms": 52.87,
+        "over_api_timeout": 0,
+        "scans": [
+          "Subquery Scan > Subquery Scan > Subquery Scan > Seq Scan > Seq Scan > Subquery Scan > Seq Scan > Seq Scan > Index Scan on chunks_pkey"
+        ],
+        "uses_hnsw": false
+      },
+      "role1_exact": {
+        "n": 190,
+        "p50_ms": 4.05,
+        "p95_ms": 4.59,
+        "max_ms": 8.51,
+        "over_api_timeout": 0,
+        "scans": [
+          "Subquery Scan > Subquery Scan > Subquery Scan > Bitmap Heap Scan > Bitmap Index Scan on chunks_acl > Seq Scan > Subquery Scan > Bitmap Heap Scan > Bitmap Index Scan on chunks_acl > Seq Scan > Index Scan on chunks_pkey",
+          "Subquery Scan > Subquery Scan > Subquery Scan > Bitmap Heap Scan > Bitmap Index Scan on chunks_acl > Seq Scan > Subquery Scan > Seq Scan > Bitmap Heap Scan > Bitmap Index Scan on chunks_acl > Index Scan on chunks_pkey"
+        ],
+        "uses_hnsw": false
+      },
+      "hnsw_build_s": 5.8,
+      "hnsw_index_mb": 27.4,
+      "db_mb_peak": 105.9,
+      "role3_hnsw": {
+        "n": 190,
+        "p50_ms": 8.36,
+        "p95_ms": 10.17,
+        "max_ms": 17.37,
+        "over_api_timeout": 0,
+        "scans": [
+          "Subquery Scan > Subquery Scan > Subquery Scan > Index Scan on chunks_embedding_hnsw_probe > Index Scan on documents_pkey > Subquery Scan > Seq Scan > Seq Scan > Index Scan on chunks_pkey"
+        ],
+        "uses_hnsw": true,
+        "dense_recall_at_50": 0.9882,
+        "result_overlap_at_30": 0.9925
+      },
+      "role1_hnsw": {
+        "n": 190,
+        "p50_ms": 5.3,
+        "p95_ms": 5.9,
+        "max_ms": 8.56,
+        "over_api_timeout": 0,
+        "scans": [
+          "Subquery Scan > Subquery Scan > Subquery Scan > Bitmap Heap Scan > Bitmap Index Scan on chunks_acl > Seq Scan > Subquery Scan > Bitmap Heap Scan > Bitmap Index Scan on chunks_acl > Seq Scan > Index Scan on chunks_pkey",
+          "Subquery Scan > Subquery Scan > Subquery Scan > Bitmap Heap Scan > Bitmap Index Scan on chunks_acl > Seq Scan > Subquery Scan > Seq Scan > Bitmap Heap Scan > Bitmap Index Scan on chunks_acl > Index Scan on chunks_pkey"
+        ],
+        "uses_hnsw": false,
+        "dense_recall_at_50": 0.9967,
+        "result_overlap_at_30": 0.9993
+      }
+    },
+    {
+      "chunks": 25000,
+      "db_mb_after_load": 172.9,
+      "neighbours": {
+        "rank1_cosine": 0.638,
+        "rank50_cosine": 0.558
+      },
+      "role3_exact": {
+        "n": 190,
+        "p50_ms": 110.12,
+        "p95_ms": 121.08,
+        "max_ms": 177.53,
+        "over_api_timeout": 0,
+        "scans": [
+          "Subquery Scan > Subquery Scan > Subquery Scan > Seq Scan > Seq Scan > Subquery Scan > Seq Scan > Index Scan on documents_pkey > Index Scan on chunks_pkey",
+          "Subquery Scan > Subquery Scan > Subquery Scan > Seq Scan > Seq Scan > Subquery Scan > Seq Scan > Seq Scan > Index Scan on chunks_pkey"
+        ],
+        "uses_hnsw": false
+      },
+      "role1_exact": {
+        "n": 190,
+        "p50_ms": 9.61,
+        "p95_ms": 10.75,
+        "max_ms": 13.66,
+        "over_api_timeout": 0,
+        "scans": [
+          "Subquery Scan > Subquery Scan > Subquery Scan > Bitmap Heap Scan > Bitmap Index Scan on chunks_acl > Seq Scan > Subquery Scan > Bitmap Heap Scan > Bitmap Index Scan on chunks_acl > Seq Scan > Index Scan on chunks_pkey",
+          "Subquery Scan > Subquery Scan > Subquery Scan > Bitmap Heap Scan > Bitmap Index Scan on chunks_acl > Seq Scan > Subquery Scan > Seq Scan > Bitmap Heap Scan > Bitmap Index Scan on chunks_acl > Index Scan on chunks_pkey"
+        ],
+        "uses_hnsw": false
+      },
+      "hnsw_build_s": 14.1,
+      "hnsw_index_mb": 66.5,
+      "db_mb_peak": 239.4,
+      "role3_hnsw": {
+        "n": 190,
+        "p50_ms": 17.82,
+        "p95_ms": 23.19,
+        "max_ms": 41.01,
+        "over_api_timeout": 0,
+        "scans": [
+          "Subquery Scan > Subquery Scan > Subquery Scan > Index Scan on chunks_embedding_hnsw_probe > Index Scan on documents_pkey > Subquery Scan > Seq Scan > Index Scan on documents_pkey > Index Scan on chunks_pkey",
+          "Subquery Scan > Subquery Scan > Subquery Scan > Index Scan on chunks_embedding_hnsw_probe > Index Scan on documents_pkey > Subquery Scan > Seq Scan > Seq Scan > Index Scan on chunks_pkey"
+        ],
+        "uses_hnsw": true,
+        "dense_recall_at_50": 0.9741,
+        "result_overlap_at_30": 0.9795
+      },
+      "role1_hnsw": {
+        "n": 190,
+        "p50_ms": 12.79,
+        "p95_ms": 15.17,
+        "max_ms": 16.3,
+        "over_api_timeout": 0,
+        "scans": [
+          "Subquery Scan > Subquery Scan > Subquery Scan > Bitmap Heap Scan > Bitmap Index Scan on chunks_acl > Seq Scan > Subquery Scan > Bitmap Heap Scan > Bitmap Index Scan on chunks_acl > Seq Scan > Index Scan on chunks_pkey",
+          "Subquery Scan > Subquery Scan > Subquery Scan > Bitmap Heap Scan > Bitmap Index Scan on chunks_acl > Seq Scan > Subquery Scan > Seq Scan > Bitmap Heap Scan > Bitmap Index Scan on chunks_acl > Index Scan on chunks_pkey"
+        ],
+        "uses_hnsw": false,
+        "dense_recall_at_50": 0.9827,
+        "result_overlap_at_30": 0.9998
+      }
+    },
+    {
+      "chunks": 50000,
+      "db_mb_after_load": 328.0,
+      "neighbours": {
+        "rank1_cosine": 0.647,
+        "rank50_cosine": 0.582
+      },
+      "role3_exact": {
+        "n": 190,
+        "p50_ms": 362.21,
+        "p95_ms": 388.51,
+        "max_ms": 661.55,
+        "over_api_timeout": 0,
+        "scans": [
+          "Subquery Scan > Subquery Scan > Subquery Scan > Seq Scan > Seq Scan > Subquery Scan > Seq Scan > Index Scan on documents_pkey > Index Scan on chunks_pkey",
+          "Subquery Scan > Subquery Scan > Subquery Scan > Seq Scan > Seq Scan > Subquery Scan > Seq Scan > Seq Scan > Index Scan on chunks_pkey"
+        ],
+        "uses_hnsw": false
+      },
+      "role1_exact": {
+        "n": 190,
+        "p50_ms": 19.9,
+        "p95_ms": 22.67,
+        "max_ms": 30.36,
+        "over_api_timeout": 0,
+        "scans": [
+          "Subquery Scan > Subquery Scan > Subquery Scan > Bitmap Heap Scan > Bitmap Index Scan on chunks_acl > Seq Scan > Subquery Scan > Bitmap Heap Scan > Bitmap Index Scan on chunks_acl > Index Scan on documents_pkey > Index Scan on chunks_pkey",
+          "Subquery Scan > Subquery Scan > Subquery Scan > Bitmap Heap Scan > Bitmap Index Scan on chunks_acl > Seq Scan > Subquery Scan > Bitmap Heap Scan > Bitmap Index Scan on chunks_acl > Seq Scan > Index Scan on chunks_pkey",
+          "Subquery Scan > Subquery Scan > Subquery Scan > Bitmap Heap Scan > Bitmap Index Scan on chunks_acl > Seq Scan > Subquery Scan > Seq Scan > Bitmap Heap Scan > Bitmap Index Scan on chunks_acl > Index Scan on chunks_pkey"
+        ],
+        "uses_hnsw": false
+      }
+    }
+  ],
+  "crossing": {
+    "budget_extra_sql_ms": 139.0,
+    "sql_p95_limit_ms": 143.58,
+    "segments": [
+      {
+        "from_chunks": 451,
+        "to_chunks": 10000,
+        "ms_per_1k_chunks": 4.67
+      },
+      {
+        "from_chunks": 10000,
+        "to_chunks": 25000,
+        "ms_per_1k_chunks": 4.8
+      },
+      {
+        "from_chunks": 25000,
+        "to_chunks": 50000,
+        "ms_per_1k_chunks": 10.7
+      }
+    ],
+    "crossing_chunks": 27103,
+    "method": "interpolated between measured 25000 and 50000"
+  },
+  "finished_at": "2026-11-30T03:53:20+00:00"
+}
