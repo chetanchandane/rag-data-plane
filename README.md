@@ -16,39 +16,23 @@ The data plane for `rag-control-plane`: a multi-tenant RAG ingestion and retriev
 
 ## Architecture
 
-```mermaid
-flowchart LR
-  subgraph aws [AWS us-east-2]
-    APIGW["API Gateway HTTP API<br/>JWT authorizer, throttle"] --> API["api Lambda<br/>FastAPI + Mangum"]
-    S3[("S3 raw bucket")] -->|Object Created| EB[EventBridge rule]
-    EB -->|IngestJob| Q[SQS ingest queue]
-    Q --> W["ingest-worker Lambda<br/>parse, chunk, embed, activate"]
-    Q -->|3 failed receives| DLQ[SQS DLQ]
-    W -->|permanent error| DLQ
-    DLQ --> CW["CloudWatch<br/>EMF metrics, SLO alarms"]
-    CW --> SNS[SNS email]
-    API -. delete jobs .-> Q
-    BR["Bedrock<br/>Titan embeddings, Nova 2 Lite, Qwen3"]
-    SSM[SSM Parameter Store]
-  end
+### Ingest path
 
-  ISS["Token issuer: scripts/issuer.py today,<br/>rag-control-plane later; JWKS on CloudFront"] -. JWT .-> C[Client]
-  C -->|Bearer JWT| APIGW
-  C -->|"presigned PUT, SHA-256 checked by S3"| S3
-  APIGW -. verifies with JWKS .-> ISS
-  API --> BR
-  W --> BR
-  API --> CO[Cohere Rerank]
-  API --> PG
-  W --> PG
-  PG[("Neon Postgres + pgvector<br/>RLS: app_api, app_ingest")]
-  API -. secrets .-> SSM
-  W -. secrets .-> SSM
-```
+![Ingest path: client to S3, EventBridge, SQS and the worker Lambda, which embeds with Bedrock Titan and writes to Neon Postgres; failures go to the DLQ, CloudWatch and an email alert](docs/ingest_path.gif)
 
-- **Query path:** the JWT authorizer verifies the token. The API sets `app.tenant_id` and `app.role_level` transaction-locally from the verified claims, checks the cache, embeds the query, runs one hybrid (vector + full-text, RRF) SQL query under RLS, then reranks. It abstains below a score threshold, or calls the LLM and validates every quote against the source.
-- **Ingest path:** S3's checksum-checked upload triggers a job. The worker claims the version with a lease, verifies its SHA-256, and inserts chunks idempotently. It activates the new version forward-only, so a job can be delivered twice, crash halfway or arrive out of order.
+S3's checksum-checked upload triggers a job through EventBridge onto SQS. The worker claims the version with a lease, verifies its SHA-256, and inserts chunks idempotently. It activates the new version forward-only, so a job can be delivered twice, crash halfway or arrive out of order. A permanent error (a corrupt PDF, say), or a message that fails 3 times, goes to the DLQ with its reason, and a CloudWatch alarm emails through SNS.
+
+### Query path
+
+![Query path: client to API Gateway and the API Lambda, hybrid search in Neon Postgres under row-level security, Bedrock Titan for the query embedding, Cohere rerank, the LLM and the citation check, then back to the client](docs/query_path.gif)
+
+The JWT authorizer verifies the token. The API sets `app.tenant_id` and `app.role_level` transaction-locally from the verified claims, checks the cache, embeds the query, runs one hybrid (vector + full-text, RRF) SQL query under RLS, then reranks. It abstains below a score threshold, or calls the LLM (Nova 2 Lite, with Qwen3 as the backup) and validates every quote against the source.
+
+### Around both paths
+
 - Every AWS resource is in Terraform (`infra/`), and a push to `main` deploys through GitHub OIDC. Traces go to Honeycomb.
+- Tokens come from `scripts/issuer.py` today (`rag-control-plane` later); API Gateway verifies them against the issuer's JWKS, served from CloudFront.
+- Both Lambdas read their secrets from SSM Parameter Store and connect to Postgres only as the RLS-bound roles `app_api` and `app_ingest`. The API also sends delete jobs to the same SQS queue.
 
 ## Quick start
 
@@ -99,6 +83,10 @@ Every answer's quotes are checked against the source text: an answer that fails 
 ## Resilience
 
 Every row of SPEC's chaos table passes (step 23). The dependency faults run in CI against the app with faulty fakes injected (`tests/api/test_chaos.py`). The queue and worker faults ran on the deployed stack as a dedicated test tenant (`docs/runbooks/chaos.md`, 2026-11-25, image `83c37e3`).
+
+![Resilience: a worker killed at 160 of 305 chunks resumes after SQS redelivers and embeds only the 145 missing chunks; a duplicate message is skipped; v2 finishing before v1 stays live while v1 is superseded](docs/resilience.gif)
+
+The three worker rows below, animated with the deployed run's numbers (times compressed: the real redelivery came 30 minutes after the crash).
 
 | Fault | What happened |
 | --- | --- |
