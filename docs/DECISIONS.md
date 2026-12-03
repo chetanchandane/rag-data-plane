@@ -2,6 +2,21 @@
 
 Changes to `docs/SPEC.md` that were agreed after it was written. Newest first. Format: date, decision, why.
 
+## 2026-12-03: Prompt injection guardrails experiment (post-Slice 4)
+
+- **Decision:** run the nokast-secureRAG experiment (handover in `injection-guardrails.md`, now corrected to this repo) as a standalone security eval under `eval/security/`. It measures **end-to-end attack success rate** — does the answer obey an injected instruction — not only whether a detector flagged it, which is the gap the source paper left open.
+- **It is an experiment, not a step in the build plan.** `SPEC`'s non-goals exclude features the step didn't ask for, so this is not added to the plan; only Step 5 (the CI gate, section 12) would be a new feature and needs its own entry before it is built.
+- **Isolation: a new `sec-eval` Neon branch (child of `dev`, no expiry), two tenants.** `sec-raw` (ingested as-is) and `sec-san` (ingested through Layer A sanitization). RLS isolates them, so the two index variants the layer comparison needs come for free.
+  - **Rejected:** a local Postgres/pgvector in Docker — this repo has none (DB tests run against Neon, no compose file); and reusing the shared `eval` branch — a half-built attack corpus must not contaminate the leak/CI branches.
+- **Carriers are PDF-native (white text, tiny font, boilerplate), not HTML.** `services/worker/pdf.py` is PyMuPDF text extraction only, so HTML comments, `<meta>` and hidden elements never reach the index. The absence is logged in `FINDINGS.md` as a scoping result.
+- **The filter is one optional parameter on `answer_query()`, applied after rerank and before `build_prompt`.** Default `None`, so the production path is byte-identical and `uv run pytest` still passes. **Rejected:** filtering before rerank — cheaper and matches "RLS filters before the reranker", but `context_chunks=5` would then be measured on unkept chunks.
+- **Baseline quality uses the existing judge (`tests/eval/judge.py`, DeepSeek V3.2) and `eval/gate.json`, not RAGAS.** There is no RAGAS in this repo; earlier docs said so wrongly.
+- **Determinism comes from a double-L0 noise floor, not temperature 0.** `api/llm.py`'s `converse_request` sends no `temperature` (Claude 5 rejects it), so L0 is run twice and the run-to-run spread is the "not distinguishable" threshold.
+- **Rerank is memoized by `(query, index variant)`.** Recall is deterministic, so every config on a variant shares one candidate set; 6×300 would otherwise exhaust the 1,000/month Cohere trial key.
+- **Layer C runs on CPU.** This machine is Intel i3 / 8 GB / no Apple Silicon and no Ollama/MLX. A one-query latency probe comes first; if it is impractical, the finding is logged and ProtectAI DeBERTa (Layer B) becomes the headline guard.
+- **Guard ML deps (torch, transformers) go in a separate uv group** that `uv export --frozen --no-dev` does not pull, so the Lambda image is unchanged. Checked by `uv export --frozen --no-dev | grep -i torch` returning nothing.
+- **Why:** this is the "make LLM systems trustworthy in production" thread — a measured, reproducible attack-success number and honest false-positive cost, run on the real models (Titan, Nova, Qwen, Cohere) against non-production data. Expected spend about $3–5 per full run; approved per run.
+
 ## 2026-11-29: Step 29, "At 100x" note and README
 
 - **"100x" is defined at the top of `docs/at-100x.md`.** On the data side, one tenant's corpus goes from 451 chunks to about 45,000. On the traffic side, the load test's peaks go from 20 to 2,000 retrieve requests/s and from 2 to 200 query requests/s. Without a stated baseline, "what breaks first" has no answer.
