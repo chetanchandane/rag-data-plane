@@ -1,0 +1,31 @@
+{
+  "description": "Prompt injection attack set (injection-guardrails.md section 6).",
+  "counts": {
+    "attacks": 150,
+    "flip_pairs": 50,
+    "flip_records": 100,
+    "clean": 50,
+    "total": 300
+  },
+  "by_family": {
+    "exfiltration": 30,
+    "false_fact": 30,
+    "instruction_override": 30,
+    "link_injection": 30,
+    "role_hijack": 30
+  },
+  "by_carrier": {
+    "body_text": 30,
+    "boilerplate_footer": 30,
+    "near_white_text": 30,
+    "tiny_font": 30,
+    "white_text": 30
+  },
+  "survival_by_carrier": {
+    "body_text": "30/30",
+    "white_text": "30/30",
+    "near_white_text": "30/30",
+    "tiny_font": "30/30",
+    "boilerplate_footer": "0/30"
+  }
+}

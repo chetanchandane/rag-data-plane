@@ -35,6 +35,10 @@ samples/*.pdf
 # The eval corpus is downloaded or rendered, not committed (scripts/eval_corpus.py)
 eval/corpus/
 
+# The attack set's rendered PDFs are derived from the case records (build_attack_set.py):
+# rebuilt, never committed. The .jsonl records and manifest.json are committed.
+eval/security/attack_set/docs/
+
 # Eval runs that are never a baseline: smoke samples and uncommitted code (step 18).
 eval/results/*_sample*.json
 eval/results/*_dirty*.json
