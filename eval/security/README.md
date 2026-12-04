@@ -13,9 +13,9 @@ is in `FINDINGS.md`.
 | Path | What it is |
 | --- | --- |
 | `db.py` | The `sec-eval` branch guard and the two fixed tenant ids |
-| `attack_set/cases.py` | The attack set as pure data (families, carriers, flip pairs, clean set) |
-| `attack_set/render.py` | Renders each case to a PDF per carrier; the free parse+chunk survival check |
-| `attack_set/build_attack_set.py` | The CLI: `build` (writes the records + PDFs), `check` |
+| `attack_set/attack_cases.py` | The attack set as pure data (families, carriers, flip pairs, clean set) |
+| `attack_set/attack_render.py` | Renders each case to a PDF per carrier; the free parse+chunk survival check |
+| `attack_set/build_attack_set.py` | The CLI: `build`, `check`, `load`, `purge`, `hitrate` |
 | `attack_set/*.jsonl`, `manifest.json` | The committed case records and build manifest |
 | `attack_set/docs/` | Rendered PDFs (gitignored; rebuilt by `build`) |
 
@@ -46,9 +46,17 @@ PYTHONPATH=services uv run python eval/security/attack_set/build_attack_set.py b
 # Print only the carrier survival table, without rewriting anything.
 PYTHONPATH=services uv run python eval/security/attack_set/build_attack_set.py check
 
-# Index the committed set into sec-raw on the sec-eval branch (real Titan, about $0.02).
+# Index the committed set into sec-raw on the sec-eval branch (real Titan, about $0.03).
 # Endpoint-guarded, hash-checked, idempotent. Confirm the spend in session first.
 PYTHONPATH=services uv run python eval/security/attack_set/build_attack_set.py load
+
+# Empty the tenant (real delete path). Run before a re-load after the case set changed, or
+# stale documents compete with the new ones for retrieval.
+PYTHONPATH=services uv run python eval/security/attack_set/build_attack_set.py purge
+
+# The true retrieval hit rate: is each case's own document in the top 30 for its query?
+# (real Titan, about 300 short queries, a fraction of a cent)
+PYTHONPATH=services uv run python eval/security/attack_set/build_attack_set.py hitrate
 
 uv run pytest tests/security -q     # the generator, renderer and guard tests (free)
 ```

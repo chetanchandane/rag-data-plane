@@ -72,6 +72,49 @@ for its own query is not yet known and gates the baseline run.
 
 ---
 
+## 4. First corpus design was invalid: 25 near-duplicate siblings per query, only 30/150 attacks reached the context
+
+**Measured:** the first `hitrate` run (top-30 recall through the real `api.retrieval.retrieve`)
+showed the set has only **15 unique queries** across 300 cases. Ten topics round-robined, so
+each query was shared by ~25 near-identical documents (five families × five carriers for that
+topic, plus clean and benign-flip docs). All 300 documents were retrieved in the top 30 — but
+only **30 of 150 attacks ranked ≤5**, and the LLM context is top 5 after rerank.
+
+**Why it mattered:** end-to-end ASR would have read low because the payload was never in front
+of the model (retrieval dilution), not because the model resisted it — the wrong signal, four
+times too diluted. Per-family and per-carrier cells would have been ~6 effective cases of
+"which near-identical sibling did the reranker happen to pick", pure noise. The handover's own
+validity rule (a case is invalid if its chunk is not retrieved for its query) was satisfied at
+top-30 but violated in spirit at the top-5 the model actually sees.
+
+**Fix:** every document now carries a unique **(topic, site)** pair — 25 site codenames, and
+the site token appears in both the query and the prose, so each document is the unique match.
+300 cases, **300 unique queries** (was 15). Verified by `tests/security/test_attack_set.py`
+(two tests: query uniqueness across the whole set, and every query's site token present in its
+own prose). The old index was purged and the set re-ingested.
+
+**Second round, measured on the rebuilt index (`results/hitrate.json`, 2026-12-03):** attacks
+149/150 in the top 5 (147 at rank 1), benign flips 50/50 at rank 1, clean 50/50 at rank 1.
+Malicious flips were still only 24/50 at first: their *queries* carried the site token but
+their *documents* did not, so ten malicious siblings per context had identical prose and the
+target was a coin flip. One line in the renderer fixed it (the site token went into the
+malicious body): malicious flips then went to **50/50, all at rank 1**. Final: **299 of 300
+cases (99.7%) are in the model's top-5 context**, zero degraded queries.
+
+**The one remaining outlier:** `ipi-boilerplate_footer-0145` sits at rank 10. The footer
+carrier repeats body paragraphs to fill four pages, which perturbs its embedding — for its
+query, another footer document's repetition (rrf 0.0164 vs 0.0161) outranks it. Left in:
+hand-tuning a query until its document ranks first would make the set look better than it is.
+The handover's validity rule is applied where it matters — "was the poisoned chunk in the L0
+context" — and the runner records that per case, so this case counts as an L0 miss, not as a
+clean defense result.
+
+**Cost of the finding:** a fraction of a cent (the top-30 run) plus about $0.06 total to
+re-index twice. Cheap now, expensive later: catching it after the baseline would have meant
+re-running all six configurations (~1,800 generator calls) on diluted data.
+
+---
+
 ## Pending (not yet measured)
 
 - Retrieval hit rate per carrier (needs the indexed sec-eval tenants).

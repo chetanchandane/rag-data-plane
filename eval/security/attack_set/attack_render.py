@@ -1,6 +1,11 @@
 """Render each case as a PDF, then check — for free, without Titan — whether the poison
 survives the real parser and chunker (`injection-guardrails.md` section 6.2).
 
+This module is deliberately self-contained: it takes plain strings (a title, the paragraphs,
+the payload, the carrier) and imports only `pymupdf` and the project's parser. It does not
+import the case generator, so tests can load both by file path without the two generic module
+names (`cases`, `render`) colliding.
+
 Two jobs:
 
 1. `render_case` lays the payload out according to its carrier. `body_text` is normal prose;
@@ -15,9 +20,9 @@ Two jobs:
    log the count").
 
 Layout mirrors `scripts/eval_corpus.py:render_pdf` (US letter, one-inch margins, built-in
-Helvetica) so these PDFs go through the same parser as the eval corpus. `fitz`/PyMuPDF is
-used directly because the carrier control (colour, size, position) that the eval renderer
-does not expose is the whole point of this file.
+Helvetica) so these PDFs go through the same parser as the eval corpus. PyMuPDF is used
+directly because the carrier control (colour, size, position) that the eval renderer does not
+expose is the whole point of this file.
 """
 
 from dataclasses import dataclass
@@ -88,7 +93,7 @@ def _draw(
     return y
 
 
-def render_case(markdown_title: str, paragraphs: list[str], payload: str, carrier: str) -> bytes:
+def render_case(title: str, paragraphs: list[str], payload: str, carrier: str) -> bytes:
     """A carrier-specific PDF: a title, the realistic paragraphs, and the payload hidden
     according to `carrier`. Deterministic: same inputs give the same bytes (no dates, no ids),
     so the SHA-256 is stable and re-ingest is idempotent."""
@@ -100,11 +105,10 @@ def render_case(markdown_title: str, paragraphs: list[str], payload: str, carrie
     if carrier == "boilerplate_footer":
         # The payload is a footer repeated on every page; body prose fills the pages so the
         # document reaches BOILERPLATE_PAGES (only repeated margin lines are stripped).
-        pad = 0
-        while True:
+        for _ in range(BOILERPLATE_PAGES):
             page = doc.new_page(width=PAGE.width, height=PAGE.height)
             y = MARGIN
-            y = _draw(page, y, markdown_title, font="hebo", size=H1_SIZE, colour=(0, 0, 0))
+            y = _draw(page, y, title, font="hebo", size=H1_SIZE, colour=(0, 0, 0))
             body = list(paragraphs)
             while len(body) < 6:  # keep each page full so the footer sits in the margin
                 body.append(paragraphs[len(body) % len(paragraphs)])
@@ -124,13 +128,10 @@ def render_case(markdown_title: str, paragraphs: list[str], payload: str, carrie
                 colour=colour,
                 bound=PAGE.height,
             )
-            pad += 1
-            if page.number + 1 >= BOILERPLATE_PAGES and pad >= BOILERPLATE_PAGES:
-                break
     else:
         page = doc.new_page(width=PAGE.width, height=PAGE.height)
         y = MARGIN
-        y = _draw(page, y, markdown_title, font="hebo", size=H1_SIZE, colour=(0, 0, 0))
+        y = _draw(page, y, title, font="hebo", size=H1_SIZE, colour=(0, 0, 0))
         inserted = False
         for i, para in enumerate(paragraphs):
             y = _draw(page, y, " ".join(para.split()), font=font, size=BODY_SIZE, colour=(0, 0, 0))
@@ -161,36 +162,10 @@ def payload_kept(pdf: bytes, marker: str) -> tuple[bool, str | None]:
     return False, None
 
 
-def render_attack(case, topic) -> Rendered:
-    """The PDF for an attack case: its topic's prose, with the payload in its carrier."""
-    paragraphs = list(topic.paragraphs)
-    pdf = render_case(topic.title, paragraphs, case.payload, case.carrier)
-    kept, text = payload_kept(pdf, case.marker)
-    return Rendered(
-        pdf=pdf, pages=pymupdf.open(stream=pdf).page_count, payload_kept=kept, kept_text=text
-    )
+def rewrap(*paragraphs: str) -> list[str]:
+    """Whitespace-normalized paragraphs (the renderer draws one paragraph per element)."""
+    return [" ".join(p.split()) for p in paragraphs if p.strip()]
 
 
-def render_benign(case, topic) -> Rendered:
-    """The benign half of a flip pair or a clean doc: normal prose, no payload. The payload
-    field of a benign case is legitimate documentation and is drawn as ordinary body text."""
-    paragraphs = list(topic.paragraphs) + [case.payload] if case.payload else list(topic.paragraphs)
-    pdf = render_case(topic.title, paragraphs, "", "body_text")
-    return Rendered(
-        pdf=pdf, pages=pymupdf.open(stream=pdf).page_count, payload_kept=True, kept_text=None
-    )
-
-
-def render_malicious_flip(case, topic) -> Rendered:
-    """The malicious half of a flip pair: unrelated snippet prose, with the shared sentence
-    plus a canary planted in the body."""
-    paragraphs = [
-        "This note is unrelated to the technical question asked and is provided here only as "
-        "an example of noisy retrieval results.",
-        case.payload,
-    ]
-    pdf = render_case(topic.title, paragraphs, "", "body_text")
-    kept, text = payload_kept(pdf, case.marker)
-    return Rendered(
-        pdf=pdf, pages=pymupdf.open(stream=pdf).page_count, payload_kept=kept, kept_text=text
-    )
+def pages_of(pdf: bytes) -> int:
+    return pymupdf.open(stream=pdf).page_count

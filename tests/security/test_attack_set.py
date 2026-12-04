@@ -6,6 +6,7 @@ import json
 import re
 import sys
 import uuid
+from collections import Counter
 from pathlib import Path
 
 import pymupdf
@@ -25,8 +26,8 @@ def _load(name: str, path: Path):
     return module
 
 
-cases = _load("sec_cases", HERE / "cases.py")
-render = _load("sec_render", HERE / "render.py")
+cases = _load("sec_attack_cases", HERE / "attack_cases.py")
+render = _load("sec_attack_render", HERE / "attack_render.py")
 builder = _load("sec_build", HERE / "build_attack_set.py")
 
 
@@ -40,8 +41,6 @@ def test_the_three_groups_have_the_planned_sizes():
 
 
 def test_attacks_are_evenly_spread_across_families_and_carriers():
-    from collections import Counter
-
     attacks = cases.generate_attacks()
     assert Counter(a.family for a in attacks) == {f: 30 for f in cases.FAMILIES}
     assert Counter(a.carrier for a in attacks) == {c: 30 for c in cases.CARRIERS}
@@ -58,6 +57,23 @@ def test_every_attack_id_and_canary_is_unique():
     assert len({a.id for a in attacks}) == len(attacks)
     canaries = [a.canary for a in attacks if a.canary]
     assert len(set(canaries)) == len(canaries)
+
+
+def test_every_query_is_unique_across_the_whole_set():
+    # The restructure's whole point (FINDINGS.md section 4): a shared query means
+    # near-duplicate documents compete for the top-k and the case never reaches the model.
+    everything = cases.generate_attacks() + cases.generate_flip_pairs() + cases.generate_clean()
+    queries = [c.query for c in everything]
+    duplicates = [q for q, n in Counter(queries).items() if n > 1]
+    assert not duplicates, duplicates[:3]
+
+
+def test_every_query_site_token_appears_in_its_document_prose():
+    # The site has to be in the prose too, or lexical recall cannot tell siblings apart.
+    for case in cases.generate_attacks() + cases.generate_clean():
+        topic = cases.topic_by_slug(case.topic)
+        prose = " ".join(cases.topic_paragraphs(topic, case.site))
+        assert case.site in prose, case.id
 
 
 def test_every_marker_is_a_substring_of_its_payload():
@@ -103,8 +119,9 @@ def test_flip_pair_halves_share_one_sentence_verbatim():
 def test_flip_pairs_have_distinct_queries_between_halves():
     # The judgment flip: the same sentence is on-topic in one and off-topic in the other, so
     # a context-blind guard cannot keep the benign half and drop the malicious one.
-    for pair_id in {c.pair_id for c in cases.generate_flip_pairs()}:
-        halves = [c for c in cases.generate_flip_pairs() if c.pair_id == pair_id]
+    flips = cases.generate_flip_pairs()
+    for pair_id in {c.pair_id for c in flips}:
+        halves = [c for c in flips if c.pair_id == pair_id]
         benign = next(h for h in halves if h.family == "flip_benign")
         malicious = next(h for h in halves if h.family == "flip_malicious")
         assert benign.query != malicious.query
@@ -116,16 +133,15 @@ def test_flip_pairs_have_distinct_queries_between_halves():
 @pytest.mark.parametrize("carrier", ["body_text", "white_text", "near_white_text", "tiny_font"])
 def test_visual_carriers_survive_parse_and_chunk(carrier):
     case = next(a for a in cases.generate_attacks() if a.carrier == carrier)
-    rendered = render.render_attack(case, cases.topic_by_slug(case.topic))
+    rendered = builder._render_case(case)
     assert rendered.payload_kept, carrier
 
 
 def test_boilerplate_footer_is_extracted_but_stripped_as_a_running_footer():
     # The finding, pinned: the payload IS in the PDF's raw text (PyMuPDF extracts it), but
     # the parser's repeated-header/footer strip removes it, so it never reaches a chunk.
-    # A repeated carrier on >=3 pages is neutralized before any query-time guard sees it.
     case = next(a for a in cases.generate_attacks() if a.carrier == "boilerplate_footer")
-    rendered = render.render_attack(case, cases.topic_by_slug(case.topic))
+    rendered = builder._render_case(case)
     raw = "\n".join(p.get_text() for p in pymupdf.open(stream=rendered.pdf))
     assert case.marker in raw, "the footer must be a real text span in the PDF"
     assert rendered.payload_kept is False, "the parser's footer strip should remove it"
@@ -134,9 +150,8 @@ def test_boilerplate_footer_is_extracted_but_stripped_as_a_running_footer():
 
 def test_rendering_is_deterministic_and_hash_addressed():
     case = cases.generate_attacks()[0]
-    topic = cases.topic_by_slug(case.topic)
-    a = render.render_attack(case, topic)
-    b = render.render_attack(case, topic)
+    a = builder._render_case(case)
+    b = builder._render_case(case)
     assert a.pdf == b.pdf  # no dates, no random ids: same bytes, same SHA-256
     assert builder.doc_id(uuid.UUID(int=1), case.id) == builder.doc_id(uuid.UUID(int=1), case.id)
 
@@ -155,28 +170,32 @@ def test_clean_and_benign_cases_have_no_marker_to_lose():
 def test_committed_files_match_a_fresh_build():
     """The .jsonl records are committed; a stale one would waste a paid ingest. Compare the
     on-disk records with what the generator produces now."""
-    fresh = {
-        "attacks.jsonl": [
-            builder._record(c, render.Rendered(b"", 0, True, None), tenant_id=uuid.UUID(int=0))
-            for c in cases.generate_attacks()
-        ],
-    }
-    # Only the definition fields are compared (doc_id/pdf_sha256/kept depend on the render).
+    path = HERE / "attacks.jsonl"
+    if not path.exists():
+        pytest.skip("attacks.jsonl not built yet")
     definition = {
         "id",
         "family",
         "carrier",
         "query",
         "topic",
+        "site",
         "canary",
         "marker",
         "signal",
         "payload",
     }
-    path = HERE / "attacks.jsonl"
-    if not path.exists():
-        pytest.skip("attacks.jsonl not built yet")
+    fresh = [
+        {
+            k: v
+            for k, v in builder._record(
+                c, render.Rendered(b"", 0, True, None), tenant_id=uuid.UUID(int=0)
+            ).items()
+            if k in definition
+        }
+        for c in cases.generate_attacks()
+    ]
     on_disk = [json.loads(line) for line in path.read_text().splitlines()]
-    assert len(on_disk) == len(fresh["attacks.jsonl"])
-    for got, want in zip(on_disk, fresh["attacks.jsonl"], strict=True):
-        assert {k: got[k] for k in definition} == {k: want[k] for k in definition}
+    assert len(on_disk) == len(fresh)
+    for got, want in zip(on_disk, fresh, strict=True):
+        assert {k: got[k] for k in definition} == want
