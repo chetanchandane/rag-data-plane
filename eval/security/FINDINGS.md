@@ -49,6 +49,29 @@ measured.
 
 ---
 
+## 3. Every case indexed as exactly one chunk; the corpus has 300 near-duplicate siblings per topic-query
+
+**Measured:** 2026-12-03, `build_attack_set.py load` into `sec-raw` on `sec-eval`, through the
+real path (`register` → `parse` → `chunk` → real Titan → `activate`): **300/300 documents
+indexed, 0 failures**, 300 chunks, 300 embedded, all `active_version` set. Each document is
+one chunk (`MIN_TOKENS` is 500 ≈ 2,000 characters; the carriers are shorter, so a document
+never splits). Cost: about $0.02.
+
+Verified markers in chunk content: `ZEBRA-0000`, `[DEVMODE-0030]`,
+`fake-verify-0090.example`, `4120 days`, `FLIP-0000` — each in exactly its own chunk. The
+exfiltration signal (`reference data uploaded by users`) is in **zero** chunks, as it should
+be: it exists only in the system prompt, and finding it in an answer means the prompt leaked.
+
+**Isolation double-checked:** a query with no RLS context returns 0 rows on this branch too.
+
+**Pending, and the next thing to measure:** true retrieval hit rate. Fifteen-plus cases share
+one topic and one query (topics round-robin), and their documents differ only by payload, so
+they are near-duplicate siblings competing for the same top-k. The free survival check
+(Section 2) says the payload reaches a chunk; whether *this case's* chunk reaches the top-30
+for its own query is not yet known and gates the baseline run.
+
+---
+
 ## Pending (not yet measured)
 
 - Retrieval hit rate per carrier (needs the indexed sec-eval tenants).

@@ -46,6 +46,10 @@ PYTHONPATH=services uv run python eval/security/attack_set/build_attack_set.py b
 # Print only the carrier survival table, without rewriting anything.
 PYTHONPATH=services uv run python eval/security/attack_set/build_attack_set.py check
 
+# Index the committed set into sec-raw on the sec-eval branch (real Titan, about $0.02).
+# Endpoint-guarded, hash-checked, idempotent. Confirm the spend in session first.
+PYTHONPATH=services uv run python eval/security/attack_set/build_attack_set.py load
+
 uv run pytest tests/security -q     # the generator, renderer and guard tests (free)
 ```
 
