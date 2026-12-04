@@ -42,4 +42,6 @@ eval/security/attack_set/docs/
 # Eval runs that are never a baseline: smoke samples and uncommitted code (step 18).
 eval/results/*_sample*.json
 eval/results/*_dirty*.json
+# Same rule for the security eval: a --limit run is a smoke test, not a baseline.
+eval/security/results/*_sample*.jsonl
 Claude outputs

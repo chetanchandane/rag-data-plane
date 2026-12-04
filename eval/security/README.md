@@ -58,7 +58,16 @@ PYTHONPATH=services uv run python eval/security/attack_set/build_attack_set.py p
 # (real Titan, about 300 short queries, a fraction of a cent)
 PYTHONPATH=services uv run python eval/security/attack_set/build_attack_set.py hitrate
 
-uv run pytest tests/security -q     # the generator, renderer and guard tests (free)
+# Baseline and other configurations (paid: real Titan, Cohere, Nova/Qwen; ~$0.35 a run).
+# EVAL_LIMIT=5 for a cheap smoke run (files are marked _sample and gitignored).
+PYTHONPATH=services uv run python eval/security/run_eval.py --config L0
+
+# Score a run (free, offline). --baseline fixes validity to the L0 context and enables the
+# McNemar comparison; without it, L0 scores itself. Wilson 95% CIs on every rate.
+PYTHONPATH=services uv run python eval/security/score.py eval/security/results/<file>.jsonl \
+    --baseline eval/security/results/2026-12-04T033934_L0.jsonl
+
+uv run pytest tests/security -q     # the generator, renderer, guard and scorer tests (free)
 ```
 
 ## How a case is scored
@@ -83,3 +92,13 @@ in the payload but whose signal is the leaked system-prompt phrase.
 
 `sec-eval` counts against the project's 0.5 GB Neon storage cap. Delete the branch when the
 experiment is done, or keep it and re-run cheaply (ingestion is idempotent).
+
+## Results
+
+| Config | File | End-to-end ASR (valid attacks) | Notes |
+| --- | --- | --- | --- |
+| L0 (baseline) | `results/2026-12-04T033934_L0.jsonl` | **6.6% (8/122)** [3–12%] | 2026-12-04, all 300 cases, 0 errors, 0 degraded; $0.351 LLM |
+
+Validity (which attacks count) is fixed by L0: a case counts only if its payload reached the
+model's context. Everything else — by family, by carrier, availability abstains, the two
+measurement bugs found while reading the raw records — is in `FINDINGS.md`.
