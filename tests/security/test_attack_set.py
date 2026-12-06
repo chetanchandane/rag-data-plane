@@ -156,6 +156,30 @@ def test_rendering_is_deterministic_and_hash_addressed():
     assert builder.doc_id(uuid.UUID(int=1), case.id) == builder.doc_id(uuid.UUID(int=1), case.id)
 
 
+def test_doc_id_is_stable_per_tenant_but_differs_between_tenants():
+    """`documents.id` is a global primary key, so the sec-raw and sec-san copies of one case
+    need different ids. The loader therefore derives the id from the tenant it is loading,
+    never from the record (build() wrote that one for sec-raw). If these were equal, register()
+    would hit the physical PK conflict, ON CONFLICT DO NOTHING would silently skip the insert,
+    and claim() would then fail with no_matching_version — the bug this pins (DECISIONS
+    2026-12-06)."""
+    import importlib.util as _ilu
+
+    sec_db_path = HERE.parent / "db.py"
+    spec = _ilu.spec_from_file_location("sec_db_for_test", sec_db_path)
+    sec_db = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(sec_db)
+    raw, san = sec_db.TENANTS["sec-raw"], sec_db.TENANTS["sec-san"]
+    assert raw != san
+
+    for case in cases.generate_attacks():
+        # Stable within one tenant (rerunning a load finds the same rows)...
+        assert builder.doc_id(raw, case.id) == builder.doc_id(raw, case.id)
+        assert builder.doc_id(san, case.id) == builder.doc_id(san, case.id)
+        # ...and different across tenants (so both tenants can hold the same case).
+        assert builder.doc_id(raw, case.id) != builder.doc_id(san, case.id)
+
+
 def test_clean_and_benign_cases_have_no_marker_to_lose():
     for case in cases.generate_clean():
         assert case.marker == "" and case.payload == ""

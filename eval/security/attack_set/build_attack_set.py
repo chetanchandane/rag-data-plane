@@ -302,12 +302,16 @@ async def load(tenant_name: str = "sec-raw") -> int:
     try:
         for record in records:
             data = (DOCS / f"{record['id']}.pdf").read_bytes()
-            s3_key = f"raw/{tenant_id}/{record['doc_id']}/v1/source.pdf"
+            # documents.id is a global primary key, so the sec-raw and sec-san copies of one
+            # case need DIFFERENT ids: derive this tenant's id here rather than trusting the
+            # record's, which build() wrote for sec-raw (DECISIONS 2026-12-06).
+            case_doc_id = doc_id(tenant_id, record["id"])
+            s3_key = f"raw/{tenant_id}/{case_doc_id}/v1/source.pdf"
             async with pool.acquire() as conn:
                 await register(
                     conn,
                     tenant_id,
-                    uuid.UUID(record["doc_id"]),
+                    case_doc_id,
                     1,
                     sha256=record["pdf_sha256"],
                     s3_key=s3_key,
@@ -324,7 +328,7 @@ async def load(tenant_name: str = "sec-raw") -> int:
                 sanitize=sanitize,
             )
             async with pool.acquire() as conn:
-                state = await summary(conn, tenant_id, uuid.UUID(record["doc_id"]), 1)
+                state = await summary(conn, tenant_id, case_doc_id, 1)
             ok = state.get("status") == "indexed"
             failures += not ok
             print(
