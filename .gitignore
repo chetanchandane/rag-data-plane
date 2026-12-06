@@ -45,3 +45,6 @@ eval/results/*_dirty*.json
 # Same rule for the security eval: a --limit run is a smoke test, not a baseline.
 eval/security/results/*_sample*.jsonl
 Claude outputs
+
+# Rerank memo: a per-index cache; stale after a load or purge (eval/security/README.md).
+eval/security/results/rerank_memo.json
