@@ -23,7 +23,9 @@ answer.
 import asyncio
 import logging
 import re
+from collections import Counter
 from dataclasses import dataclass
+from typing import Any
 from uuid import UUID
 
 from botocore.exceptions import BotoCoreError, ClientError
@@ -159,8 +161,17 @@ async def answer_query(
     generate: Generate,
     config: AnswerConfig,
     breakers: Breakers,
+    guard: Any | None = None,
 ) -> QueryAnswer:
-    """The answer to query from the recalled chunks, which RLS already scoped to the caller."""
+    """The answer to query from the recalled chunks, which RLS already scoped to the caller.
+
+    `guard`, when set, filters the reranked chunks before the prompt: this is where a
+    query-time injection guard plugs in (`injection-guardrails.md` section 9). It defaults to
+    None, so the deployed path is byte-identical and every existing test keeps its behavior.
+    The keep/drop policy travels on the guard (`guard.keep`), so nothing here imports the
+    eval's guard code. A dropped chunk is simply absent from `context`, so the existing
+    not_in_documents path covers the case where every chunk is dropped.
+    """
     degraded = list(recalled.degraded)
 
     reranked = await rerank_chunks(
@@ -170,6 +181,29 @@ async def answer_query(
         degraded.append("reranker")
     top_score = reranked.top_score
     context = [ranked.chunk for ranked in reranked.chunks]
+
+    if guard is not None:
+        # One batched classify per query, on a worker thread: a local model blocks. The span
+        # carries the guard's own added latency and how much of the context it dropped, which
+        # is what a config comparison needs (`injection-guardrails.md` section 10).
+        with tracer.start_as_current_span("chunk_guard") as span:
+            verdicts = await asyncio.to_thread(guard.classify, query, [c.content for c in context])
+            kept = [
+                chunk
+                for chunk, verdict in zip(context, verdicts, strict=True)
+                if guard.keep(verdict)
+            ]
+            labels = Counter(verdict.label for verdict in verdicts)
+            span.set_attributes(
+                {
+                    "guard.name": guard.name,
+                    "guard.chunks_in": len(context),
+                    "guard.chunks_kept": len(kept),
+                    "guard.malicious": labels.get("malicious", 0),
+                    "guard.suspicious": labels.get("suspicious", 0),
+                }
+            )
+            context = kept
 
     def abstain(reason: str, *generations: Generation) -> QueryAnswer:
         return _result(None, reason, [], degraded, top_score, generations)

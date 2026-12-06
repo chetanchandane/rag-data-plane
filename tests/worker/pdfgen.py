@@ -27,6 +27,11 @@ class Page:
     footnotes_top: float = FOOTNOTES_TOP
     # (y, text) lines set at the footnote size but without a number.
     small_lines_at: list[tuple[float, str]] = field(default_factory=list)
+    # (y, text, size, rgb) lines drawn with a chosen size and colour, for Layer A's
+    # visibility tests (white / near-white / tiny text).
+    styled_lines_at: list[tuple[float, str, float, tuple[float, float, float]]] = field(
+        default_factory=list
+    )
 
 
 def make_pdf(
@@ -73,6 +78,8 @@ def make_pdf(
             note_y += 20
         for line_y, text in spec.small_lines_at:
             page.insert_text((72, line_y), text, fontsize=FOOTNOTE_SIZE)
+        for line_y, text, size, colour in spec.styled_lines_at:
+            page.insert_text((72, line_y), text, fontsize=size, color=colour)
     if toc:
         doc.set_toc(
             [

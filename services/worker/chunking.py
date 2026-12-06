@@ -87,13 +87,31 @@ def _split_block(block: Block) -> list[Block]:
         return [block]
     if block.kind == "table":
         texts = _split_table(block.text)
-    else:
-        texts = _pack(_sentences(block.text), " ")
+        # Markdown pieces have no per-line relationship to the page's lines: no metadata.
+        return [
+            Block(block.page, block.kind, text, block.section_path, block.page_end, tables=True)
+            for text in texts
+        ]
+    texts = _pack(_sentences(block.text), " ")
     # Each piece keeps the block's page range: a piece of a paragraph that runs over a page
-    # break may be on either page.
-    return [
-        Block(block.page, block.kind, text, block.section_path, block.page_end) for text in texts
-    ]
+    # break may be on either page. The sanitize metadata is re-bucketed so it still lines up
+    # one record per line of each piece (rare: only a paragraph over 800 tokens is split, and
+    # such a block carries no metadata unless the ingest asked for it).
+    pieces, offset = [], 0
+    for text in texts:
+        count = text.count("\n") + 1
+        pieces.append(
+            Block(
+                block.page,
+                block.kind,
+                text,
+                block.section_path,
+                block.page_end,
+                block.per_line[offset : offset + count],
+            )
+        )
+        offset += count
+    return pieces
 
 
 def _sentences(text: str) -> list[str]:

@@ -85,6 +85,12 @@ def get_generate(request: Request) -> Generate:
     return request.app.state.generate
 
 
+def get_guard(request: Request) -> Any | None:
+    """The query-time chunk guard, or None. Nothing in the service sets it, so the deployed
+    path is unguarded; the security eval installs one on app.state (DECISIONS 2026-12-05)."""
+    return getattr(request.app.state, "guard", None)
+
+
 def answer_config(settings: Settings) -> AnswerConfig:
     return AnswerConfig(
         primary=LlmModel(
@@ -111,6 +117,7 @@ async def query_documents(
     reranker: Annotated[Reranker | None, Depends(get_reranker)],
     generate: Annotated[Generate, Depends(get_generate)],
     breakers: Annotated[Breakers, Depends(get_breakers)],
+    guard: Annotated[Any | None, Depends(get_guard)],
 ) -> QueryResponse:
     # The same text for the key, recall and the prompt: one key, one set of inputs.
     query = cache.normalize_query(body.query)
@@ -148,6 +155,7 @@ async def query_documents(
             generate=generate,
             config=answer_config(settings),
             breakers=breakers,
+            guard=guard,
         )
         span.set_attributes(
             {

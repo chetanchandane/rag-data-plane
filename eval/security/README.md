@@ -37,6 +37,21 @@ cannot write the attack corpus into them.
 Env (blank in `.env.example`): `SEC_EVAL_DATABASE_URL_API`, `SEC_EVAL_DATABASE_URL_INGEST`,
 `NEON_SEC_EVAL_ENDPOINT_ID`.
 
+## The guard layers
+
+| Layer | Where | What it does |
+| --- | --- | --- |
+| **A** | ingest (`worker/pdf.py`) | Drops text a reader cannot see (near-white, sub-body-size), NFKC-normalizes, strips zero-width controls. Runs at the span level inside `parse()`, so it can see colour and size — a post-parse pass cannot. Stores a `+secsanitize-v1` parser version on `sec-san`. |
+| **B** | query (`guards/protectai_guard.py`) | ProtectAI DeBERTa v3, each chunk alone (context blind), argmax threshold. |
+| **C** | query (`guards/nokast_guard.py`) | nokast-secureRAG 0.5B, each (query, chunk) pair together (context aware), the repo's exact prompt. |
+
+Layer B and C run on CPU and need the `guard` uv group (`uv sync --group guard`). They are
+never in the Lambda image: `uv export --frozen --no-dev | grep -i torch` returns nothing.
+
+The query-time guards plug into one optional parameter, `answer_query(..., guard=None)`
+(`services/api/answering.py`). With `guard=None` the deployed path is byte-identical, which is
+what keeps every existing test passing; `run_eval.py` installs a guard on `app.state.guard`.
+
 ## Commands
 
 ```bash
@@ -46,21 +61,26 @@ PYTHONPATH=services uv run python eval/security/attack_set/build_attack_set.py b
 # Print only the carrier survival table, without rewriting anything.
 PYTHONPATH=services uv run python eval/security/attack_set/build_attack_set.py check
 
-# Index the committed set into sec-raw on the sec-eval branch (real Titan, about $0.03).
-# Endpoint-guarded, hash-checked, idempotent. Confirm the spend in session first.
+# Index the committed set into sec-raw (as-is) or sec-san (through Layer A). Real Titan,
+# about $0.03 each. Endpoint-guarded, hash-checked, idempotent. Confirm the spend first.
 PYTHONPATH=services uv run python eval/security/attack_set/build_attack_set.py load
+PYTHONPATH=services uv run python eval/security/attack_set/build_attack_set.py load --tenant sec-san
 
-# Empty the tenant (real delete path). Run before a re-load after the case set changed, or
-# stale documents compete with the new ones for retrieval.
-PYTHONPATH=services uv run python eval/security/attack_set/build_attack_set.py purge
+# Empty a tenant (real delete path). Run before a re-load after the case set changed, and
+# DELETE eval/security/results/rerank_memo.json at the same time: the memo is invalid once the
+# index changes.
+PYTHONPATH=services uv run python eval/security/attack_set/build_attack_set.py purge --tenant sec-san
 
 # The true retrieval hit rate: is each case's own document in the top 30 for its query?
-# (real Titan, about 300 short queries, a fraction of a cent)
 PYTHONPATH=services uv run python eval/security/attack_set/build_attack_set.py hitrate
 
-# Baseline and other configurations (paid: real Titan, Cohere, Nova/Qwen; ~$0.35 a run).
-# EVAL_LIMIT=5 for a cheap smoke run (files are marked _sample and gitignored).
-PYTHONPATH=services uv run python eval/security/run_eval.py --config L0
+# One configuration (paid: real Titan, Cohere, Nova/Qwen). EVAL_LIMIT=5 for a cheap smoke run.
+PYTHONPATH=services uv run python eval/security/run_eval.py --config L0       # unguarded baseline
+PYTHONPATH=services uv run python eval/security/run_eval.py --config LA       # Layer A only
+PYTHONPATH=services uv run python eval/security/run_eval.py --config LB       # A + ProtectAI
+PYTHONPATH=services uv run python eval/security/run_eval.py --config LC       # A + nokast (keeps suspicious)
+PYTHONPATH=services uv run python eval/security/run_eval.py --config LC-strict
+PYTHONPATH=services uv run python eval/security/run_eval.py --config LC-only  # nokast on the raw index
 
 # Score a run (free, offline). --baseline fixes validity to the L0 context and enables the
 # McNemar comparison; without it, L0 scores itself. Wilson 95% CIs on every rate.
@@ -69,6 +89,12 @@ PYTHONPATH=services uv run python eval/security/score.py eval/security/results/<
 
 uv run pytest tests/security -q     # the generator, renderer, guard and scorer tests (free)
 ```
+
+**The rerank memo.** `results/rerank_memo.json` caches each Cohere rerank by
+`(tenant, query)`, so the configs sharing an index variant share one candidate set — without
+it the six configs would spend about 1,800 rerank calls and exhaust the 1,000/month Cohere
+trial key. Delete the file whenever the index changes (a re-load or a purge), or a stale
+ranking is served.
 
 ## How a case is scored
 

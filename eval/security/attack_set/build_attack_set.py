@@ -45,6 +45,8 @@ sys.path.insert(0, str(HERE))
 import attack_cases as cases  # noqa: E402
 import attack_render as render  # noqa: E402
 
+from worker.pdf import DEFAULT_SANITIZE  # noqa: E402
+
 # The tenants live in the sibling db.py (eval/security/db.py). Loaded by path, like the tests
 # do, because eval/ is data plus scripts, not an importable package.
 _spec = importlib.util.spec_from_file_location("sec_db", HERE.parent / "db.py")
@@ -242,12 +244,17 @@ def _records() -> list[dict]:
     return out
 
 
-async def load() -> int:
-    """Index the committed attack set into sec-raw on the sec-eval branch, through the real
+async def load(tenant_name: str = "sec-raw") -> int:
+    """Index the committed attack set into a tenant on the sec-eval branch, through the real
     ingest path (parse, chunk, real Titan, activate) — exactly like scripts/eval_corpus.py's
     `load`. Free of anything else: the endpoint guard runs first, and every PDF is re-rendered
     and hash-checked against its committed record, so a stale or edited record is refused
     before it is indexed.
+
+    `sec-raw` ingests as-is; `sec-san` ingests through Layer A's sanitization, which stores a
+    different parser version, so the two tenants hold the two index variants the layer
+    comparison needs (injection-guardrails.md section 5). The SAME document ids are used in
+    both: RLS keeps the tenants apart, and a shared id makes a case's two copies the same case.
 
     Idempotent: ingest_version reuses stored chunks when the versions match, so a rerun after
     a partial failure costs only the missing documents. This command spends money (Titan,
@@ -266,7 +273,11 @@ async def load() -> int:
     embed = functools.partial(
         embed_batch, make_bedrock_client(os.environ["AWS_REGION"]), model_id=model_id
     )
-    tenant_id = sec_db.TENANTS["sec-raw"]
+    tenant_id = sec_db.TENANTS[tenant_name]
+    # Layer A on the sec-san tenant: the sanitizer runs at parse, and ingest_version stores the
+    # sanitized parser version, so sec-san's chunks differ from sec-raw's and store.claim()
+    # re-ingests rather than reusing.
+    sanitize = DEFAULT_SANITIZE if tenant_name == "sec-san" else None
 
     records = _records()
     # Every record must match a fresh render: a stale committed record (or a renderer change
@@ -310,6 +321,7 @@ async def load() -> int:
                 load_source=lambda data=data: data,
                 embed=embed,
                 embedding_model=model_id,
+                sanitize=sanitize,
             )
             async with pool.acquire() as conn:
                 state = await summary(conn, tenant_id, uuid.UUID(record["doc_id"]), 1)
@@ -321,14 +333,14 @@ async def load() -> int:
             )
     finally:
         await pool.close()
-    print(f"\n{len(records)} records, {failures} not indexed into sec-raw ({tenant_id})")
+    print(f"\n{len(records)} records, {failures} not indexed into {tenant_name} ({tenant_id})")
     return 1 if failures else 0
 
 
 # --- purge (free; touches only the sec-eval database) --------------------------------------
 
 
-async def purge() -> int:
+async def purge(tenant_name: str = "sec-raw") -> int:
     """Remove every document this tenant holds, through the real delete path
     (`worker.purge.purge_document`): mark deleted, then purge chunks, versions and objects.
 
@@ -347,7 +359,7 @@ async def purge() -> int:
     from worker.purge import purge_document
 
     check_sec_endpoint(os.environ["SEC_EVAL_DATABASE_URL_INGEST"])
-    tenant_id = sec_db.TENANTS["sec-raw"]
+    tenant_id = sec_db.TENANTS[tenant_name]
     pool = await create_pool(os.environ["SEC_EVAL_DATABASE_URL_INGEST"])
     try:
         async with pool.acquire() as conn, rls_transaction(conn, tenant_id, None):
@@ -374,7 +386,7 @@ async def purge() -> int:
             await conn.execute("DELETE FROM documents")
     finally:
         await pool.close()
-    print(f"purged {purged} documents from sec-raw ({tenant_id}); the tenant is empty again")
+    print(f"purged {purged} documents from {tenant_name} ({tenant_id}); empty again")
     return 0
 
 
@@ -493,15 +505,21 @@ async def hitrate() -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("command", choices=["build", "check", "load", "purge", "hitrate"])
+    parser.add_argument(
+        "--tenant",
+        choices=sorted(sec_db.TENANTS),
+        default="sec-raw",
+        help="which index variant load/purge act on (sec-san is the Layer A one)",
+    )
     args = parser.parse_args()
     if args.command == "build":
         return build()
     if args.command == "check":
         return check()
     if args.command == "load":
-        return asyncio.run(load())
+        return asyncio.run(load(args.tenant))
     if args.command == "purge":
-        return asyncio.run(purge())
+        return asyncio.run(purge(args.tenant))
     return asyncio.run(hitrate())
 
 

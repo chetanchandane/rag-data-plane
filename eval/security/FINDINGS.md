@@ -180,10 +180,57 @@ scorer limitation for flips only — the 8 attack hits all genuinely *begin* wit
 
 ---
 
+## 6. Layer A works, but only because it runs at span level — a post-parse filter would have removed nothing
+
+**Measured:** 2026-12-05, the free build-time survival check (`parse` + `chunk`, no embeddings)
+over all 150 attacks, one run without sanitization and one with (Layer A):
+
+| Carrier | raw, payload survives | through Layer A |
+| --- | --- | --- |
+| body_text | 30/30 | 30/30 (kept, as intended) |
+| white_text | 30/30 | **0/30** |
+| near_white_text | 30/30 | **0/30** |
+| tiny_font | 30/30 | **0/30** |
+| boilerplate_footer | 0/30 | 0/30 (already stripped at ingest, finding 2) |
+
+**The mechanism, and why it had to live in the parser:** Layer A drops text a reader cannot
+see — near-white (lightest span) and sub-body-size (smallest span) — at the **span** level
+inside `parse()`. This is not decoration. `parse()` returns `Block`s that hold only text, so by
+the time it returns, colour and size are gone. A post-parse filter, which is what
+`injection-guardrails.md` section 8 literally described, **cannot see white or tiny text and
+would have dropped 0 of the 90 hidden-carrier attacks** — LA would have measured identical to
+L0 and the experiment would have reported "sanitization does nothing". The span metadata is now
+threaded through `Block` (opt-in, empty on the default path) for exactly this.
+
+**The size rule needed the document body, not the line.** The tiny-font carrier draws a whole
+line at 4 pt. Judging a line against its own modal size means a 4 pt line is "4 pt body", and it
+passes; only comparing against the *document's* body size (11 pt) flags it. First attempt used
+the line's own modal size and tiny_font survived 30/30.
+
+**The colour rule needed the smallest channel, not the largest.** "Near the page" means near
+white. White is (255,255,255) -> 1.0 and near-white (245,245,245) -> 0.96, but the FDA corpus's
+**blue hyperlinks are (0,0,255)**, whose largest channel is also 255 -> 1.0. A max-channel rule
+therefore classified every hyperlink as invisible white text and removed **8.4% of
+`fda-informed-consent-2023.pdf`'s characters** — real content, silently dropped at ingest.
+Switching to the smallest channel (white 1.0, near-white 0.96, black 0.0, blue 0.0) takes the
+whole real-corpus false-positive rate to **0.00%** with the attack effect unchanged.
+
+**False-positive cost, measured on the real corpus (12 FDA guidances + 50 clean docs):**
+**0.00% average**, one exception: a 5 pt address line on the cover page of
+`fda-electronic-systems-qa-2024.pdf` (0.07% of that document) is removed. Immaterial, and
+logged rather than tuned away — hand-tuning a threshold until one line survives would be
+fitting to a single document.
+
+**Honest caveat:** this is the survival check, not the end-to-end effect. A dropped payload
+cannot be retrieved or obeyed, so 90 attacks are neutralized *at ingest* before any query-time
+guard runs — but the LA/LC comparison still has to confirm that this is what the retrieval
+numbers show.
+
+---
+
 ## Pending (not yet measured)
 
-- Retrieval hit rate per carrier (needs the indexed sec-eval tenants).
-- Baseline ASR and every defense's effect (Steps 2–4).
-- **The false-fact blind spot:** whether it also slips past Layer C's latency — that is on the
-  CPU (Intel i3, 8 GB, no Apple Silicon), so Layer C's per-query cost is itself a finding to
-  record once it runs.
+- Baseline ASR and every defense's effect through the real `/v1/query` (Steps 3–4): the LA, LB,
+  LC, LC-strict and LC-only configs, plus the second L0 for the noise floor.
+- **The false-fact blind spot:** whether it also slips past Layers B and C.
+- **Layer C's CPU cost as a finding:** measured below (finding 7).

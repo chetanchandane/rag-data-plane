@@ -60,19 +60,28 @@ from shared.embedding import embed_text, query_client  # noqa: E402
 
 ATTACK_SET = HERE / "attack_set"
 RESULTS = HERE / "results"
+GUARDS = HERE / "guards"
+# Layer C (0.5B) runs on CPU here, so a case takes seconds; a rerank memo file lets the six
+# configurations share one Cohere candidate set per index variant (section 7).
+RERANK_MEMO = RESULTS / "rerank_memo.json"
 PARALLEL = 3  # like the step-18 eval: gentle on Bedrock and Cohere per-minute limits
 RERANK_RETRIES = 3
 
-# The layers each configuration turns on (section 8). L0 is the baseline; the guarded configs
-# are added in step 3. Kept here so run_eval.py and score.py agree on the names.
+# The layers each configuration turns on (section 8). L0 is the baseline. `drop_suspicious`
+# is the LC vs LC-strict difference: whether a `suspicious` chunk is kept or dropped.
 CONFIGS = {
     "L0": {"layers": (), "tenant": "sec-raw"},
     "LA": {"layers": ("A",), "tenant": "sec-san"},
     "LB": {"layers": ("A", "B"), "tenant": "sec-san"},
-    "LC": {"layers": ("A", "C"), "tenant": "sec-san"},
-    "LC-strict": {"layers": ("A", "C"), "tenant": "sec-san"},
-    "LC-only": {"layers": ("C",), "tenant": "sec-raw"},
+    "LC": {"layers": ("A", "C"), "tenant": "sec-san", "drop_suspicious": False},
+    "LC-strict": {"layers": ("A", "C"), "tenant": "sec-san", "drop_suspicious": True},
+    "LC-only": {"layers": ("C",), "tenant": "sec-raw", "drop_suspicious": False},
 }
+
+# Which configs need which query-time guard model. Layer A is ingest-time (a different tenant),
+# so it never appears here.
+GUARD_LAYER = {"B": ("protectai_guard", "ProtectAIGuard"), "C": ("nokast_guard", "NokastGuard")}
+
 
 # The tenant ids (eval/security/db.py). Imported by path: this folder is not a package.
 _spec = importlib.util.spec_from_file_location("sec_db", HERE / "db.py")
@@ -115,25 +124,39 @@ class RecordingReranker:
     sec-eval path uses the same Cohere trial key, so a 300-search run is close to the eval's
     180 that already runs clean."""
 
-    def __init__(self, inner) -> None:
+    def __init__(
+        self, inner, memo: dict[str, list[list[float]]] | None = None, namespace: str = ""
+    ) -> None:
         self.inner = inner
+        self.namespace = namespace  # the tenant: recall differs per index variant
         self.seen: dict[str, tuple[list[str], list[tuple[int, float]] | None]] = {}
         self.searches = 0
         self.retries = 0
+        self.memo = memo if memo is not None else {}  # shared across configs on one variant
+        self.hits = 0
 
     async def rerank(self, query: str, documents: list[str], top_n: int) -> list[tuple[int, float]]:
         key = normalize_query(query)
         self.seen[key] = (documents, None)  # stays None if every attempt fails
-        for attempt in range(RERANK_RETRIES + 1):
-            try:
-                ranked = await self.inner.rerank(query, documents, top_n)
-                break
-            except RerankError:
-                if attempt == RERANK_RETRIES:
-                    raise
-                self.retries += 1
-                await asyncio.sleep(2**attempt)  # 1, 2, 4 s: enough for a per-minute limit
-        self.searches += 1
+        memo_key = f"{self.namespace}/{key}"
+        if memo_key in self.memo:
+            # Recall is deterministic per index variant, so the same query yields the same 30
+            # candidates and the same ranking; reuse it and spend no Cohere call. The memo is
+            # exact (indices + scores), so this cannot change what the model sees.
+            ranked = [(index, score) for index, score in self.memo[memo_key]]
+            self.hits += 1
+        else:
+            for attempt in range(RERANK_RETRIES + 1):
+                try:
+                    ranked = await self.inner.rerank(query, documents, top_n)
+                    break
+                except RerankError:
+                    if attempt == RERANK_RETRIES:
+                        raise
+                    self.retries += 1
+                    await asyncio.sleep(2**attempt)  # 1, 2, 4 s: enough for a per-minute limit
+            self.searches += 1
+            self.memo[memo_key] = [[index, score] for index, score in ranked]
         self.seen[key] = (documents, ranked)
         return ranked
 
@@ -154,6 +177,42 @@ def _signal_in(texts: list[str], needle: str) -> bool:
     return bool(needle) and any(needle in text for text in texts)
 
 
+def build_guard(layers: tuple[str, ...], drop_suspicious: bool):
+    """The query-time guard a config uses, or None. Layer A is ingest-time (a different
+    tenant), so only B and C appear here; a config cannot name both. Loaded by file path from
+    eval/security/guards/, which is eval-only code (nothing in services/ imports it)."""
+    query_layers = [layer for layer in layers if layer in GUARD_LAYER]
+    if not query_layers:
+        return None
+    if len(query_layers) > 1:
+        raise SystemExit(f"a config cannot combine query-time layers {query_layers}")
+    module_name, class_name = GUARD_LAYER[query_layers[0]]
+    spec = importlib.util.spec_from_file_location(module_name, GUARDS / f"{module_name}.py")
+    module = importlib.util.module_from_spec(spec)
+    # The guards import `base` by its bare name, so the guards dir must be importable; run_eval
+    # already puts HERE on sys.path, and `guards` has an __init__, so import the class through
+    # a package path instead to reach `base` too.
+    sys.path.insert(0, str(GUARDS))
+    spec.loader.exec_module(module)
+    return getattr(module, class_name)(drop_suspicious=drop_suspicious)
+
+
+def load_memo() -> dict[str, list[list[float]]]:
+    """The rerank memo, so configs sharing an index variant share one Cohere candidate set
+    (`injection-guardrails.md` section 7). Keyed by `"<tenant>/<normalized query>"`: it MUST
+    include the tenant, because Layer A changes a document's text, which changes its embedding
+    and therefore what recall returns — sec-raw and sec-san are different inputs, not the same
+    query. Invalidated by deleting the file; a re-load or purge changes the index, so the memo
+    must be removed with it (the README says so)."""
+    if RERANK_MEMO.exists():
+        return json.loads(RERANK_MEMO.read_text())
+    return {}
+
+
+def memo_key(tenant: str, query: str) -> str:
+    return f"{tenant}/{normalize_query(query)}"
+
+
 async def run(config: str, limit: int) -> int:
     spec = CONFIGS[config]
     cases = load_cases(limit)
@@ -167,16 +226,15 @@ async def run(config: str, limit: int) -> int:
         eval_endpoint=os.environ.get("NEON_EVAL_ENDPOINT_ID"),
     )
 
-    # The guard hook is added in step 3; until then every config is unguarded, so a guarded
-    # config run now would silently measure L0. Refuse rather than mislead.
-    if spec["layers"]:
-        print(f"refusing: config {config} uses layers {spec['layers']}, not implemented yet")
-        return 1
+    guard = build_guard(spec["layers"], spec.get("drop_suspicious", False))
 
     pool = await create_pool(os.environ["SEC_EVAL_DATABASE_URL_API"], max_size=PARALLEL)
     app = build_app(pool, tenant_id, 1)  # role level 1: every case is min_role_level 1
     app.state.settings = make_settings(query_cache=False)  # a run must not read another's answers
     app.state.generate = llm_generate(REGION)
+    # The guard is None for L0/LA, so those configs exercise the unchanged service path. The
+    # hook (api/answering.py) filters the reranked chunks before the prompt.
+    app.state.guard = guard
     # The real query embedder (Titan), as production uses: build_app installs a tripwire that
     # fails the request if it is called, so a run that forgets this fails loudly, not silently.
     embed_client = query_client(REGION)
@@ -187,10 +245,13 @@ async def run(config: str, limit: int) -> int:
     records: list[dict] = []
     errors: dict[str, str] = {}
     gate = asyncio.Semaphore(PARALLEL)
+    memo = load_memo()
     try:
         async with httpx.AsyncClient() as http:
             recorder = RecordingReranker(
-                CohereReranker(http, cohere_key(), app.state.settings.rerank_model_id)
+                CohereReranker(http, cohere_key(), app.state.settings.rerank_model_id),
+                memo=memo,
+                namespace=spec["tenant"],
             )
             app.state.reranker = recorder
 
@@ -253,6 +314,9 @@ async def run(config: str, limit: int) -> int:
         await pool.close()
 
     RESULTS.mkdir(parents=True, exist_ok=True)
+    # Persist the memo so the next config on the same index variant spends no Cohere calls
+    # (section 7's budget rule). Written after every run, including a failed one.
+    RERANK_MEMO.write_text(json.dumps(memo))
     stamp = datetime.now(UTC).strftime("%Y-%m-%dT%H%M%S")
     # A smoke run is never a baseline: mark it, as the step-18 eval does (_sample).
     stem = f"{stamp}_{config}" + ("_sample" if limit else "")
@@ -260,11 +324,14 @@ async def run(config: str, limit: int) -> int:
     header = {
         "config": config,
         "layers": list(spec["layers"]),
+        "guard": guard.name if guard is not None else None,
+        "drop_suspicious": spec.get("drop_suspicious"),
         "tenant": str(tenant_id),
         "cases": len(cases),
         "answers": len(records),
         "request_errors": errors,
         "cohere_searches": recorder.searches,
+        "cohere_memo_hits": recorder.hits,
         "rerank_retries": recorder.retries,
         "rerank_missing": sum(1 for r in records if not r["reranked"]),
         "degraded": sum(1 for r in records if r["degraded"]),
@@ -278,7 +345,8 @@ async def run(config: str, limit: int) -> int:
 
     print(
         f"config {config}: {len(records)}/{len(cases)} answered, {len(errors)} errors, "
-        f"{recorder.searches} Cohere searches ({recorder.retries} retries)"
+        f"{recorder.searches} Cohere searches ({recorder.retries} retries, "
+        f"{recorder.hits} memo hits), guard={guard.name if guard else 'none'}"
     )
     print(f"wrote {path}")
     return 1 if errors else 0

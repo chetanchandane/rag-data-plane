@@ -73,3 +73,17 @@ dev = [
     "ruff>=0.17.5",
     "uvicorn>=0.54.0",
 ]
+# The security eval's guard models (Layer B ProtectAI DeBERTa, Layer C nokast 0.5B). Kept out
+# of the runtime `dependencies`, so `uv export --frozen --no-dev` never pulls torch into the
+# Lambda image (injection-guardrails.md section 4).
+# torch is pinned to 2.2.2 because that is the last release with an Intel-Mac (x86_64 macOS)
+# wheel, and this machine is an Intel i3 with no Apple Silicon: 2.3+ has only arm64/Linux/Windows
+# wheels. transformers is pinned <5 for the same reason (transformers 5 requires torch >= 2.6,
+# so it disables torch entirely here). Bump both when the eval moves to Apple Silicon or Linux.
+guard = [
+    "torch==2.2.2",
+    "transformers>=4.44,<5",
+    # torch 2.2.2 is compiled against NumPy 1.x and fails to initialise under NumPy 2.x.
+    "numpy<2",
+]
+

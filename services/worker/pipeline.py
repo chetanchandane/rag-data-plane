@@ -28,7 +28,13 @@ from shared.errors import PermanentError
 from shared.jobs import parse_s3_key
 from worker import store
 from worker.chunking import CHUNKER_VERSION, chunk
-from worker.pdf import PARSER_VERSION, page_count, parse, verify_hash
+from worker.pdf import (
+    SanitizeConfig,
+    page_count,
+    parse,
+    parser_version,
+    verify_hash,
+)
 
 log = logging.getLogger(__name__)
 tracer = trace.get_tracer(__name__)
@@ -69,12 +75,18 @@ async def ingest_version(
     embed: Embed,
     embedding_model: str,
     delete_source: DeleteSource | None = None,
+    sanitize: SanitizeConfig | None = None,
 ) -> IngestResult:
     """Claim, verify, parse, chunk, embed, insert and activate one version.
 
     delete_source removes the uploaded file. It's called only when the document is deleted:
     the file may have been uploaded after the purge ran (a presigned URL lives 15 minutes),
     and nothing else would ever remove it. None where there is no stored file (local runs).
+
+    sanitize turns on Layer A (visibility sanitization at parse). The default None is the
+    deployed path: no caller passes it, so the worker is unchanged. A sanitized ingest stores
+    a different parser version, or store.claim() would reuse the raw chunks (DECISIONS
+    2026-12-05).
     """
     try:
         parts = parse_s3_key(s3_key)
@@ -110,7 +122,7 @@ async def ingest_version(
         return IngestResult(outcome="skipped")
 
     try:
-        return await _process(pool, claim, load_source, embed, embedding_model, seconds)
+        return await _process(pool, claim, load_source, embed, embedding_model, seconds, sanitize)
     except Exception as exc:
         # Exception, not BaseException: a killed process (Ctrl-C, Lambda timeout) records
         # nothing, like a real crash. Its lease expires and the next delivery resumes.
@@ -125,6 +137,7 @@ async def _process(
     embed: Embed,
     embedding_model: str,
     seconds: dict[str, float],
+    sanitize: SanitizeConfig | None,
 ) -> IngestResult:
     with _stage(seconds, "load_and_verify") as span:
         data = await asyncio.to_thread(load_source)
@@ -133,9 +146,15 @@ async def _process(
 
     # Parsing is CPU-bound; a thread keeps the event loop free.
     with _stage(seconds, "parse") as span:
-        blocks = await asyncio.to_thread(parse, data)
+        blocks = await asyncio.to_thread(parse, data, sanitize=sanitize)
         pages = page_count(data)
-        span.set_attributes({"ingest.pages": pages, "ingest.blocks": len(blocks)})
+        span.set_attributes(
+            {
+                "ingest.pages": pages,
+                "ingest.blocks": len(blocks),
+                "ingest.sanitized": sanitize is not None,
+            }
+        )
 
     with _stage(seconds, "chunk") as span:
         chunks = chunk(blocks)
@@ -145,7 +164,7 @@ async def _process(
         await store.start_embedding(
             conn,
             claim,
-            parser=PARSER_VERSION,
+            parser=parser_version(sanitize),
             chunker_version=CHUNKER_VERSION,
             embedding_model=embedding_model,
             chunk_count=len(chunks),
