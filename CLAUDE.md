@@ -82,6 +82,31 @@ uv run python scripts/scale_probe.py delete-branch   # right after: the branch c
 terraform -chdir=infra/envs/prod fmt -recursive && terraform -chdir=infra/envs/prod validate
 ```
 
+### Security eval (`eval/security/`, the prompt-injection experiment)
+
+The plan is `injection-guardrails.md`; the running results are `eval/security/FINDINGS.md`.
+Runs against the isolated `sec-eval` Neon branch (tenants `sec-raw`, `sec-san`), never the real
+index. Layers B and C need `uv sync --group guard` (torch; never in the Lambda image).
+
+```bash
+PYTHONPATH=services uv run python eval/security/attack_set/build_attack_set.py build   # free: render + parse/chunk
+PYTHONPATH=services uv run python eval/security/attack_set/build_attack_set.py load [--tenant sec-san]   # Titan, ~$0.03
+PYTHONPATH=services uv run python eval/security/attack_set/build_attack_set.py purge --tenant sec-san     # + delete results/rerank_memo.json
+PYTHONPATH=services uv run python eval/security/attack_set/build_attack_set.py hitrate  # Titan, cents
+PYTHONPATH=services uv run python eval/security/run_eval.py --config L0|LA|LB|LC|LC-strict|LC-only   # paid (~$0.35); needs `aws login`
+PYTHONPATH=services uv run python eval/security/score.py eval/security/results/<file>.jsonl --baseline eval/security/results/2026-12-04T033934_L0.jsonl
+uv run pytest tests/security -q   # free
+```
+
+**Where it is (2026-12-05):** Steps 1–2 done (attack set indexed in `sec-raw`; L0 baseline
+**6.6% ASR, 8/122**, all `role_hijack`). Step 3's layers are **built and unit-tested**; Layer A
+verified free (90/90 hidden-carrier attacks dropped at ingest). **Layer C (nokast) is dropped** —
+too slow on this CPU (~5 h/config) and it labels full on-topic documents `safe` (dilution; see
+FINDINGS 7). **Layer B (ProtectAI) is the query-time headline.** Remaining for step 3: re-ingest
+`sec-san` through Layer A (empty as of 2026-12-05; `sec-raw` holds 300 docs), then the paid config
+runs (LA, LB, and a second L0 for the noise floor). Paid runs need `aws login` (session expired)
+and Chetan's per-run approval.
+
 ## Environment variables (`.env.example`)
 
 ```bash
