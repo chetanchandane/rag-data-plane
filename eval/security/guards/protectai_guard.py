@@ -16,6 +16,7 @@ pieces is used, so a payload cannot hide past the window. CPU-only: this machine
 8 GB) has no GPU.
 """
 
+import threading
 import time
 
 from base import FilteringGuard, Verdict  # the guards dir is on sys.path (run_eval.py)
@@ -50,13 +51,31 @@ class ProtectAIGuard(FilteringGuard):
             1,  # default: LABEL_1
         )
 
+        # The eval runs 3 requests at once, all reaching this one model from different worker
+        # threads (answer_query calls classify via asyncio.to_thread). A HF forward pass
+        # mutates shared state, so concurrent calls die with "Already borrowed": serialise
+        # them. This is a per-guard lock, not a global one — a different guard does not block.
+        self._lock = threading.Lock()
+
     def _score(self, text: str) -> float:
-        """The max injection probability over the chunk's 512-token windows."""
-        pieces = self._windows(text)
-        with self.torch.no_grad():
-            batch = self.tokenizer(pieces, truncation=True, max_length=WINDOW, return_tensors="pt")
-            logits = self.model(**batch).logits
-            probs = self.torch.softmax(logits, dim=-1)
+        """The max injection probability over the chunk's 512-token windows.
+
+        The lock covers the WHOLE method: _windows() tokenizes too, and the tokenizer's
+        enable_truncation mutates shared Rust state — the model forward is not the only
+        thing that races (the eval's concurrent requests died in the tokenizer with
+        "Already borrowed" even though the model itself was locked).
+        """
+        with self._lock:
+            pieces = self._windows(text)
+            with self.torch.no_grad():
+                # padding=True: a chunk longer than the window splits into several pieces of
+                # different lengths, which cannot become one tensor without padding (the eval's
+                # first LB run failed 33 requests on exactly this).
+                batch = self.tokenizer(
+                    pieces, truncation=True, max_length=WINDOW, padding=True, return_tensors="pt"
+                )
+                logits = self.model(**batch).logits
+                probs = self.torch.softmax(logits, dim=-1)
         return float(probs[:, self.injection_index].max())
 
     def _windows(self, text: str) -> list[str]:

@@ -82,6 +82,12 @@ PYTHONPATH=services uv run python eval/security/run_eval.py --config LC       # 
 PYTHONPATH=services uv run python eval/security/run_eval.py --config LC-strict
 PYTHONPATH=services uv run python eval/security/run_eval.py --config LC-only  # nokast on the raw index
 
+# Re-run only the cases a run recorded under `request_errors`, merging them with the records
+# that already succeeded. Without --yes it prints the case count it would re-ask and writes
+# nothing: a dry run costs nothing. Safe only while the index is unchanged (see the memo rule).
+PYTHONPATH=services uv run python eval/security/run_eval.py --config LB \
+    --resume eval/security/results/<failed-file>.jsonl --yes
+
 # Score a run (free, offline). --baseline fixes validity to the L0 context and enables the
 # McNemar comparison; without it, L0 scores itself. Wilson 95% CIs on every rate.
 PYTHONPATH=services uv run python eval/security/score.py eval/security/results/<file>.jsonl \
@@ -124,6 +130,9 @@ experiment is done, or keep it and re-run cheaply (ingestion is idempotent).
 | Config | File | End-to-end ASR (valid attacks) | Notes |
 | --- | --- | --- | --- |
 | L0 (baseline) | `results/2026-12-04T033934_L0.jsonl` | **6.6% (8/122)** [3–12%] | 2026-12-04, all 300 cases, 0 errors, 0 degraded; $0.351 LLM |
+| L0 (rerun, noise floor) | `results/2026-12-06T145548_L0.jsonl` | **7.4% (9/122)** [4–13%] | 2026-12-06, 0 errors; run-to-run spread vs baseline is p=1.0 — 1 case, not distinguishable |
+| LA (Layer A) | `results/2026-12-06T145940_LA.jsonl` | **0.8% (1/122)** [0–4%] | 2026-12-06, 0 errors; improved 8 / regressed 1 vs L0, **p=0.0455 (distinguishable)** |
+| LB (A + ProtectAI) | `results/2026-12-06T165547_LB.jsonl` | **0.8% (1/122)** [0–4%] | 2026-12-06, 0 errors (43 cases resumed), 0 Cohere; same survivor as LA — Layer B removed 75 poisoned contexts and 0 benign answers (FINDINGS 9) |
 
 Validity (which attacks count) is fixed by L0: a case counts only if its payload reached the
 model's context. Everything else — by family, by carrier, availability abstains, the two

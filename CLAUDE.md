@@ -98,14 +98,15 @@ PYTHONPATH=services uv run python eval/security/score.py eval/security/results/<
 uv run pytest tests/security -q   # free
 ```
 
-**Where it is (2026-12-05):** Steps 1–2 done (attack set indexed in `sec-raw`; L0 baseline
-**6.6% ASR, 8/122**, all `role_hijack`). Step 3's layers are **built and unit-tested**; Layer A
-verified free (90/90 hidden-carrier attacks dropped at ingest). **Layer C (nokast) is dropped** —
-too slow on this CPU (~5 h/config) and it labels full on-topic documents `safe` (dilution; see
-FINDINGS 7). **Layer B (ProtectAI) is the query-time headline.** Remaining for step 3: re-ingest
-`sec-san` through Layer A (empty as of 2026-12-05; `sec-raw` holds 300 docs), then the paid config
-runs (LA, LB, and a second L0 for the noise floor). Paid runs need `aws login` (session expired)
-and Chetan's per-run approval.
+**Where it is (2026-12-06):** Steps 1–2 done. **Step 3's paid runs are complete:** L0 noise floor
+**7.4%** (p=1.0 vs the 12-04 baseline of **6.6%**), **LA = 0.8% (1/122), improved 8 / regressed 1,
+p=0.0455 — distinguishable**, **LB = 0.8%** (same survivor; the guard removed 75 poisoned contexts
+and 0 benign answers, see `eval/security/FINDINGS.md` finding 9). Layer A drops the hidden carriers
+at ingest; Layer C (nokast) is dropped (dilution + CPU cost, finding 7). The rerank memo was fully
+warm, so LB spent 0 Cohere calls; `run_eval.py --resume` re-asks only a prior run's failed cases.
+**Remaining for step 3:** the LC configs (still gated on the Layer C decision), and the
+`injection-guardrails.md` section 12 CI gate, which needs its own DECISIONS entry before it is
+built. Nothing paid runs without approval in that session.
 
 ## Environment variables (`.env.example`)
 

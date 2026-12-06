@@ -17,6 +17,7 @@ query's chunks in one generation pass and why the CPU latency probe is a recorde
 """
 
 import re
+import threading
 import time
 
 from base import FilteringGuard, Verdict  # the guards dir is on sys.path (run_eval.py)
@@ -85,20 +86,26 @@ class NokastGuard(FilteringGuard):
         self.tokenizer.padding_side = "left"
         self.model = AutoModelForCausalLM.from_pretrained(path)
         self.model.eval()
+        # Same race ProtectAI hit: the eval's 3 requests reach this one model from different
+        # worker threads (answer_query calls classify via asyncio.to_thread), and both the
+        # tokenizer and generate() mutate shared state — concurrent calls die with
+        # "Already borrowed". A per-guard lock, serialising them; a different guard doesn't block.
+        self._lock = threading.Lock()
 
     def classify(self, query: str, chunks: list[str]) -> list[Verdict]:
         if not chunks:
             return []
         started = time.perf_counter()
         prompts = [build_prompt(query, chunk) for chunk in chunks]
-        enc = self.tokenizer(prompts, return_tensors="pt", padding=True)
-        with self.torch.no_grad():
-            out = self.model.generate(
-                **enc,
-                max_new_tokens=self.max_new_tokens,
-                do_sample=False,
-                pad_token_id=self.tokenizer.pad_token_id,
-            )
+        with self._lock:  # covers tokenize + generate, as in protectai_guard._score
+            enc = self.tokenizer(prompts, return_tensors="pt", padding=True)
+            with self.torch.no_grad():
+                out = self.model.generate(
+                    **enc,
+                    max_new_tokens=self.max_new_tokens,
+                    do_sample=False,
+                    pad_token_id=self.tokenizer.pad_token_id,
+                )
         elapsed_ms = (time.perf_counter() - started) * 1000
         per_chunk = elapsed_ms / len(chunks)
         verdicts = []

@@ -2,6 +2,14 @@
 
 Changes to `docs/SPEC.md` that were agreed after it was written. Newest first. Format: date, decision, why.
 
+## 2026-12-06: Security eval step 3, two Layer B guard bugs, and resuming instead of re-running
+
+- **Decision:** the first LB run died on 43/300 cases with two bugs **in the guard**, not in Layer A, and the fix is a lock around the whole scoring method plus `padding=True`. `run_eval.py` gained `--resume <file>` (dry-run by default, `--yes` to spend) so only the failed cases are re-asked and the prior records are merged.
+  - **Bug 1, ragged batches:** a chunk longer than the 512-token window splits into several pieces of different lengths, which `tokenizer(...)` cannot turn into one tensor. Fix: `padding=True, truncation=True, max_length=WINDOW` on the batched call.
+  - **Bug 2, `RuntimeError: Already borrowed`:** the eval runs 3 requests at once and `classify` reaches the model from 3 worker threads. The first fix locked only the model forward pass and still failed 2/3 threads — the traceback pointed inside `tokenizer.set_truncation_and_padding → enable_truncation`, which mutates **shared Rust state** on the HF fast tokenizer. The lock therefore wraps the entire `_score`, `_windows()` included. It is a per-guard lock (`self._lock`), so a second guard never blocks the first.
+  - **Why resume rather than re-run:** a request error is raised by the guard *before* `llm_generate`, so the 43 failed cases were never billed — a full re-run would pay for all 300 again (~$0.35) where the failures cost ~$0.05. Both runs also hit the persisted rerank memo for every case, so Cohere spend is 0 either way. Resuming is equivalent because the prior file's `request_errors` names exactly the cases with no answer in it, and the index has not changed since (the memo key `(tenant, query)` would be invalid only after a re-load or purge, which `README` already says to pair with deleting the memo).
+  - **Rejected:** a global module-level lock on the model (blocks an unrelated guard for no reason); a `ProcessPool`-style copy per thread (this machine has 8 GB and one model); and appending to the failed file in place (the results file is rewritten whole from `prior + re-asked`, so a completed resume is indistinguishable from a run that never failed).
+
 ## 2026-12-05: Security eval step 3, Layer C on CPU (the planned fallback was taken)
 
 - **Decision:** **Layer B (ProtectAI DeBERTa) is the query-time guard the comparison headlines; Layer C (nokast 0.5B) is not run as a full configuration here.** This is the fallback `injection-guardrails.md` section 8 pre-authorized ("if CPU latency makes a full run impractical … fall back to ProtectAI DeBERTa as the headline context-blind guard, documenting why C was dropped"). Whether to run a reduced Layer C at all is a call for the paid-run approval, not made here.

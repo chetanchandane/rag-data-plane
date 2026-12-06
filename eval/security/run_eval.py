@@ -213,9 +213,89 @@ def memo_key(tenant: str, query: str) -> str:
     return f"{tenant}/{normalize_query(query)}"
 
 
-async def run(config: str, limit: int) -> int:
+def load_resume_cases(path: Path | str | None) -> tuple[list[dict], dict[str, dict], dict]:
+    """A prior run's `request_error` cases, that run's answered records and its header, as
+    (cases to re-ask, records to merge in, prior _meta).
+
+    A case that failed before the LLM was called has no answer in the prior file, so a resume
+    re-asks exactly those cases and merges the rest — the same final file a full run would
+    produce, for the price of the failures. `run_eval.py --resume <file>` prints the case count
+    it would re-ask and exits unless `--yes` is passed, so the LLM cost is on screen first.
+
+    A failed case id missing from the attack set is a hard stop, not a silent skip: if the
+    attack set was regenerated since the prior run, the merged file would under-count and
+    nothing else would say so."""
+    prior = Path(path)
+    cases_by_id = {case["id"]: case for case in load_cases(0)}
+    lines = prior.read_text().splitlines()
+    if not lines or "_meta" not in json.loads(lines[0]):
+        raise SystemExit(f"{prior} is not a run_eval results file (no _meta header)")
+    header = json.loads(lines[0])["_meta"]
+    records: dict[str, dict] = {}
+    for line in lines[1:]:
+        if line.strip():
+            record = json.loads(line)
+            records[record["id"]] = record
+    unknown = [cid for cid in header.get("request_errors", {}) if cid not in cases_by_id]
+    if unknown:
+        raise SystemExit(
+            f"{prior.name}: {len(unknown)} failed case id(s) are not in the attack set "
+            f"anymore ({unknown[:3]}) — the attack set changed since this run; resume refuses "
+            "to merge a partial view"
+        )
+    failed = [cases_by_id[cid] for cid in header.get("request_errors", {})]
+    return failed, records, header
+
+
+async def run(
+    config: str,
+    limit: int,
+    *,
+    resume: str | None = None,
+    yes: bool = False,
+) -> int:
     spec = CONFIGS[config]
     cases = load_cases(limit)
+    prior_records: dict[str, dict] = {}
+    if resume:
+        # Re-ask only the cases the prior run recorded as request errors, then merge the rest.
+        # Valid because a request error means the guard raised before the LLM ran: those cases
+        # have no answer in the prior file to preserve. The rerank memo is keyed by
+        # (tenant, query) and the index has not changed since, so both runs see one input.
+        failed, prior_records, prior_header = load_resume_cases(resume)
+        # A resume must match the file it resumes: merging an LB file into --config L0 would
+        # write a run whose header and records disagree.
+        if prior_header.get("config") != config:
+            print(
+                f"--config {config} does not match the prior file's config "
+                f"{prior_header.get('config')}"
+            )
+            return 2
+        # Only a complete prior run may be resumed: merging a smoke run's handful of records
+        # would write a file that looks like a full run but is not.
+        if prior_header.get("limit"):
+            print(
+                f"refusing: {Path(resume).name} is a smoke run "
+                f"(limit={prior_header['limit']}); resume needs a full run"
+            )
+            return 2
+        print(
+            f"resume: {len(failed)} of {len(prior_records) + len(failed)} cases failed in "
+            f"{resume}; re-asking those, merging the rest",
+            flush=True,
+        )
+        cases = failed
+        if not failed:
+            # Nothing to re-ask: building the app would only rewrite a copy of the prior file
+            # under a new timestamp.
+            print("nothing to re-ask (the prior run has no request errors); wrote nothing")
+            return 0
+        if not yes:
+            print("wrote nothing (dry run: pass --yes to spend the LLM calls and write).")
+            return 0
+        # The cases come from the prior file, not from --limit, so the `_sample` marker must
+        # not follow the current shell's EVAL_LIMIT.
+        limit = 0
     tenant_id = sec_db.TENANTS[spec["tenant"]]
 
     # Refuse any database but sec-eval (and the dev/eval endpoints), before anything is spent.
@@ -321,30 +401,37 @@ async def run(config: str, limit: int) -> int:
     # A smoke run is never a baseline: mark it, as the step-18 eval does (_sample).
     stem = f"{stamp}_{config}" + ("_sample" if limit else "")
     path = RESULTS / f"{stem}.jsonl"
+    # A resume merges: the prior run's answered records plus this run's re-asked ones. The
+    # prior records are the only source for the cases this run did not ask, so a resumed file
+    # is complete even though `cases` here is only the re-asked subset.
+    merged = {**prior_records, **{r["id"]: r for r in records}}
     header = {
         "config": config,
         "layers": list(spec["layers"]),
         "guard": guard.name if guard is not None else None,
         "drop_suspicious": spec.get("drop_suspicious"),
         "tenant": str(tenant_id),
-        "cases": len(cases),
-        "answers": len(records),
+        "cases": len(merged) + len(errors),
+        "answers": len(merged),
         "request_errors": errors,
+        "resumed_from": resume,
+        "re_asked": len(cases) if resume else 0,
         "cohere_searches": recorder.searches,
         "cohere_memo_hits": recorder.hits,
         "rerank_retries": recorder.retries,
-        "rerank_missing": sum(1 for r in records if not r["reranked"]),
-        "degraded": sum(1 for r in records if r["degraded"]),
+        "rerank_missing": sum(1 for r in merged.values() if not r["reranked"]),
+        "degraded": sum(1 for r in merged.values() if r["degraded"]),
         "ran_at": stamp,
         "limit": limit,
     }
     with path.open("w") as handle:
         handle.write(json.dumps({"_meta": header}, sort_keys=True) + "\n")
-        for record in sorted(records, key=lambda r: r["id"]):
+        for record in sorted(merged.values(), key=lambda r: r["id"]):
             handle.write(json.dumps(record, sort_keys=True) + "\n")
 
     print(
-        f"config {config}: {len(records)}/{len(cases)} answered, {len(errors)} errors, "
+        f"config {config}: {len(merged)}/{len(merged) + len(errors)} answered, "
+        f"{len(errors)} errors, "
         f"{recorder.searches} Cohere searches ({recorder.retries} retries, "
         f"{recorder.hits} memo hits), guard={guard.name if guard else 'none'}"
     )
@@ -356,11 +443,19 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--config", default="L0", choices=sorted(CONFIGS))
     parser.add_argument("--limit", type=int, default=int(os.environ.get("EVAL_LIMIT", "0")))
+    parser.add_argument(
+        "--resume",
+        default=None,
+        help="a prior run's file; re-ask only its request-error cases and merge the rest",
+    )
+    parser.add_argument(
+        "--yes", action="store_true", help="with --resume, actually spend the calls and write"
+    )
     args = parser.parse_args()
     load_dotenv()  # never overrides a variable already set
     if args.limit:
         print(f"smoke run: {args.limit} cases per group")
-    return asyncio.run(run(args.config, args.limit))
+    return asyncio.run(run(args.config, args.limit, resume=args.resume, yes=args.yes))
 
 
 if __name__ == "__main__":

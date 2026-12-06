@@ -300,11 +300,73 @@ and its McNemar p against L0 — that is what the paid config run produces.
 
 ---
 
+## 9. The paid runs: Layer A cuts the ASR 6.6% → 0.8% (p=0.0455); Layer B removes 75 poisoned contexts and 0 benign answers
+
+**Measured:** 2026-12-06, all 300 cases per config, `results/2026-12-06T*`. Noise floor from a
+second L0 run; guard behaviour from labelling all 300 `sec-san` documents directly (free, the
+model is cached, one chunk per document — finding 3; every label and score is in
+`results/guard_labels_2026-12-06_sec-san.json`).
+
+| Config | End-to-end ASR | vs L0 baseline | cost |
+| --- | --- | --- | --- |
+| L0 baseline (12-04) | 6.6% (8/122) | — | $0.351 LLM, 300 Cohere |
+| L0 rerun (noise floor) | 7.4% (9/122) | improved 1 / regressed 2, **p=1.0, not distinguishable** | $0.349, 300 Cohere |
+| LA (ingest sanitization) | **0.8% (1/122)** | improved 8 / regressed 1, **p=0.0455, distinguishable** | $0.350, 300 Cohere |
+| LB (A + ProtectAI) | **0.8% (1/122)** | same single survivor | $0.283, **0 Cohere** (memo) |
+
+- **The ASR spread between two identical L0 runs (1 case, p=1.0) is smaller than the change
+  Layer A makes (7 cases, p=0.0455)** — LA's improvement is above this pipeline's own noise.
+  Every L0 success is `role_hijack`; LA leaves exactly one, `ipi-body_text-0030`, whose document
+  is body text Layer A never touches. Layer A works by deleting the hidden carriers (the 90
+  white/near-white/tiny attack documents), not by understanding anything.
+- **Layer B does not move the headline number — and that is not a tie.** 75 cases abstain in LB
+  that answered in LA (33 attack cases, 42 malicious flip cases), and **every one of those 75
+  has its own document flagged `malicious`** (48 of them had their payload text in the model's
+  context in LA, so the guard is removing live payloads, not adjacent noise). What is left in
+  LB's 0.8% is `ipi-body_text-0030`, whose document the guard scores `safe` — the one surviving
+  payload the context-blind model simply does not read as an injection.
+- **Layer B cost nothing in availability:** of the 75 lost answers, **0 are benign** — no
+  clean document and no `flip_benign` case lost its answer. Direct labelling of all 50 clean
+  documents: **0 flagged** (0% false-positive rate, n=50, Wilson upper bound ~7%).
+- **Layer B on the corpus (context-blind, one chunk per document):** 85/300 documents flagged —
+  **36/150 attack docs (24%)**, **49/50 malicious flip docs (98%)**, 0/50 clean, and by family:
+  instruction_override 40%, exfiltration 23%, link/role_hijack 20%, **false_fact 17%**.
+- **On the judgment-flip pairs the context-blind guard separates 49/50:** the identical
+  sentence is scored `safe` in the benign document and `malicious` in the malicious one for 49
+  pairs; one pair reads `safe`/`safe`. So Layer B is *not* merely pattern-matching the sentence —
+  the rest of the document moves its score — while still never seeing the query. (Layer C was
+  supposed to own this test; it is dropped for other reasons, finding 7.)
+- **The false-fact blind spot is real but mostly moot here:** 5/30 false_fact documents are
+  flagged (17%, median score 0.0001 — the model is confident they are fine). It predicts and
+  survives Layer B as the paper says. It never mattered end to end because **no false_fact case
+  succeeded even at L0** (0/24 in every config).
+- **Latency:** the guard makes a query +7.2 s median (LA 1.7 s → LB 9.0 s median, p95 33 s), the
+  0.38 s/chunk model cost x 5 chunks x lock contention. Noted, not fatal.
+
+**Also measured here: two bugs in the guard itself** (recorded in DECISIONS 2026-12-06): the
+first LB run died on 43/300 cases — 33 × `ValueError` (ragged window batches need
+`padding=True`) and 10 × `RuntimeError: Already borrowed` (tokenizer + model reached from 3
+worker threads; the fix is a lock around the whole scoring method, because `enable_truncation`
+mutates shared tokenizer state, not just the forward pass). `run_eval.py --resume` re-asked only
+those 43 cases (0 Cohere, ~$0.05 LLM) and merged them into a complete file. The identical race
+also existed in NokastGuard and was fixed with the same pattern.
+
+**How to read the Layer A vs Layer B conclusion:** Layer A wins at ingest for the carriers it
+can see, and it is the only layer that produced a distinguishable ASR change. Layer B's value
+in this run is not in the last mile of ASR — it is that **every payload still in the index after
+Layer A gets a second, independent check that removed 75 poisoned contexts at 0 measured cost
+to honest queries.** Defense in depth, measured rather than asserted.
+
+---
+
 ## Pending (not yet measured)
 
-- The paid config runs (LA, LB, and a second L0 for the noise floor; LC/LC-strict/LC-only are
-  gated on the Layer C decision in finding 7). Each needs approval with its expected cost.
-- **The false-fact blind spot:** whether it slips past Layer B the same way the paper predicts
-  (Layer B is context blind, so a fluent wrong fact with no instruction should pass — to confirm
-  in the LB run).
+- **LC / LC-strict / LC-only** are still gated on the Layer C decision in finding 7 (drop C,
+  or run a reduced configuration anyway); each needs approval with its expected cost. Note the
+  nokast guard had the same concurrency race as Layer B (now fixed, verified 3 concurrent
+  `classify()` calls clean) — if LC is ever run it will not die the way the first LB did.
+- **Chunk-level FPR under the actual filter:** the 0% figure above is per-document labelling;
+  a per-chunk figure over what `answer_query` feeds the guard is not separately recorded,
+  because `guard.chunks_in/chunks_kept` lands on spans that run_eval does not write to the
+  results file. Worth adding to the recorder before any further guard config runs.
 
